@@ -2278,6 +2278,19 @@ class GatewayHandler(V7Ops):
                                 f"({obs_method} {obs['path_shape']}): status {obs_status} does not prove a closure"
                             ),
                         }
+                    if kind == "ruled_out" and 200 <= obs_status < 300:
+                        _denial_claim_re = re.compile(
+                            r"\b(?:40[01345]|415|422|role[- ]gated|forbidden|unauthorized|denied|rejected|blocked|invalid_choice|not allowed)\b",
+                            re.I,
+                        )
+                        if _denial_claim_re.search(str(payload.get("summary") or "")):
+                            return {
+                                "ok": False,
+                                "error": (
+                                    f"cannot record ruled_out denial/gate claim anchored to HTTP {obs_status} flow {flow!r} "
+                                    f"({obs_method} {obs['path_shape']}): a 2xx response contradicts a blocked/4xx closure claim"
+                                ),
+                            }
             summary_text = str(payload["summary"]).strip()
             existing = self.store.conn.execute(
                 "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? AND COALESCE(wave, 1)=? LIMIT 1",
@@ -3093,7 +3106,9 @@ def list_obs_flows(
     has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, header_fn, body_fn, summary_mode, offset > 0))
     if not has_any_filter and scoped_flows is None:
         rows = [_redact_obs_row(dict(r)) for r in store.list_observations(tid, limit=limit)]
-        return {"ok": True, "observations": rows}
+        total_row = store.conn.execute("SELECT COUNT(*) FROM observations WHERE target_id=?", (tid,)).fetchone()
+        total = int(total_row[0]) if total_row is not None else len(rows)
+        return {"ok": True, "observations": rows, "total": total, "has_more": total > len(rows)}
 
     fts_candidates: set[str] | None = None
     if (header_fn or body_fn) and not redact_secrets:

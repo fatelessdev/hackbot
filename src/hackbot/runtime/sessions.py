@@ -162,7 +162,7 @@ def set_session(
     except (ValueError, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"invalid session credentials: {exc}"}
     if not cookies and not headers and not jwt_tok:
-        return {"ok": False, "error": "session_set requires at least one cookie (--cookies-json), header (-H), or jwt_raw"}
+        return {"ok": False, "error": "session_set requires at least one cookie (--cookies-stdin), header (-H), or jwt_raw"}
 
     store.save_session(
         target_id,

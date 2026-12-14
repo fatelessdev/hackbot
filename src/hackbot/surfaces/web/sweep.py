@@ -1722,6 +1722,14 @@ class ParameterSweeper:
             elif (
                 200 <= b1_status < 300
                 and 200 <= m_status < 300
+                and mut["kind"] == "csrf_bypass"
+                and not m_noop
+                and not m_json_err
+            ):
+                classification = "csrf_accepted_without_valid_token"
+            elif (
+                200 <= b1_status < 300
+                and 200 <= m_status < 300
                 and mut["kind"] == "ct_switch"
                 and mut.get("encoding") != base_kind
                 and not m_noop
@@ -1734,7 +1742,7 @@ class ParameterSweeper:
             elif (
                 200 <= b1_status < 300
                 and 200 <= m_status < 300
-                and mut["kind"] != "ct_switch"
+                and mut["kind"] not in ("ct_switch", "csrf_bypass")
                 and not m_noop
                 and not m_json_err
                 and m_sig != eff_b1_sig
@@ -2141,6 +2149,41 @@ def _build_parser_diff_mutations(spec: dict[str, Any], *, max_mutations: int = 1
                 "headers": hdrs,
             }
         )
+
+    # Universal CSRF validation differential: when a state-changing request carries a CSRF field,
+    # test exact-body submission with the CSRF token omitted and corrupted (2 bounded requests).
+    if eff_method in ("POST", "PUT", "PATCH", "DELETE"):
+        if kind == "json" and json_obj is not None:
+            csrf_json_keys = [k for k in json_obj.keys() if str(k).lower() in _PARSER_DIFF_CSRF_FIELDS]
+            for ck in csrf_json_keys[:1]:
+                absent_obj = {k: v for k, v in json_obj.items() if k != ck}
+                _add(f"csrf_absent:{ck}", "csrf_bypass", "json", ck, url, absent_obj, "application/json")
+                bad_obj = dict(json_obj)
+                bad_obj[ck] = "hb_invalid_csrf_0000"
+                _add(f"csrf_invalid:{ck}", "csrf_bypass", "json", ck, url, bad_obj, "application/json")
+        elif kind == "form" and pairs:
+            csrf_form_keys = [k for k, _v in pairs if str(k).lower() in _PARSER_DIFF_CSRF_FIELDS]
+            for ck in csrf_form_keys[:1]:
+                absent_pairs = [(k, v) for k, v in pairs if k != ck]
+                _add(
+                    f"csrf_absent:{ck}",
+                    "csrf_bypass",
+                    "form",
+                    ck,
+                    url,
+                    urlencode(absent_pairs),
+                    "application/x-www-form-urlencoded",
+                )
+                bad_pairs = [(k, "hb_invalid_csrf_0000" if k == ck else v) for k, v in pairs]
+                _add(
+                    f"csrf_invalid:{ck}",
+                    "csrf_bypass",
+                    "form",
+                    ck,
+                    url,
+                    urlencode(bad_pairs),
+                    "application/x-www-form-urlencoded",
+                )
 
     if kind == "json" and json_obj is not None:
         if pairs:

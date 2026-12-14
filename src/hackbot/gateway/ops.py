@@ -12,6 +12,7 @@ import re
 import shlex
 import sqlite3
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -548,9 +549,7 @@ class V7Ops:
                 allowed_cids = _allowed_final_gate_cands()
                 rows = [r for r in rows if int(r["cand_id"]) in allowed_cids]
             out_list: dict[str, Any] = {"ok": True, "candidates": [self._candidate_view(r, full=False, run=run) for r in rows]}
-            budget = self._run_budget_info(run)
-            if budget is not None:
-                out_list["budget"] = budget
+            self._maybe_attach_budget(run, out_list)
             return out_list
         if action == "amend":
             cid = payload.get("cand_id") or payload.get("candidate_id")
@@ -608,10 +607,19 @@ class V7Ops:
         t = self._target(run)
         is_web = str(t["surface_type"]) in ("web", "mobile")
         title = " ".join(str(payload.get("title") or "").split())
-        raw_locs = payload.get("locations") or payload.get("at") or []
+        raw_locs = payload.get("locations")
+        if not raw_locs:
+            at_val = payload.get("at")
+            # YAML `at: 2026-12-14T00:30:00Z` parses as datetime/date; never crash or treat timestamps as URL locations.
+            if isinstance(at_val, (datetime, date)):
+                raw_locs = []
+            else:
+                raw_locs = at_val or []
         if isinstance(raw_locs, str):
             raw_locs = [raw_locs]
-        locations = [str(x).strip() for x in raw_locs if str(x).strip()]
+        elif not isinstance(raw_locs, (list, tuple, set)):
+            raw_locs = [raw_locs]
+        locations = [str(x).strip() for x in raw_locs if not isinstance(x, (datetime, date)) and str(x).strip()]
         version = str(payload.get("version") or ("live" if is_web else "")).strip()
         story = str(payload.get("story") or "").strip()
         missing = [n for n, v in (("--title", title), ("--at", locations), ("--version", version), ("--story", story)) if not v]
@@ -699,10 +707,22 @@ class V7Ops:
         out_res: dict[str, Any] = {"ok": True, "cand_id": cand_id, "feedback": feedback}
         if advisory:
             out_res["advisory"] = advisory[:3]
-        budget = self._run_budget_info(run)
-        if budget is not None:
-            out_res["budget"] = budget
+        self._maybe_attach_budget(run, out_res)
         return out_res
+
+    _HUNTER_CLOCK_HIDDEN_ROLES: frozenset[str] = frozenset({"cartographer", "web_broad", "web_deep", "chainer"})
+    _HUNTER_BUDGET_REVEAL_M: float = 15.0
+
+    def _maybe_attach_budget(self, run: dict[str, Any], out: dict[str, Any]) -> None:
+        """Attach `budget` on candidate/verdict responses, respecting Turn-83/85 clock hiding for hunters (>15m left)."""
+        budget = self._run_budget_info(run)
+        if budget is None:
+            return
+        if str(run.get("role") or "") in self._HUNTER_CLOCK_HIDDEN_ROLES:
+            rem = budget.get("remaining_m")
+            if rem is None or float(rem) > self._HUNTER_BUDGET_REVEAL_M:
+                return
+        out["budget"] = budget
 
     def _allowed_workspace_roots(self, run: dict[str, Any]) -> tuple[Path, ...]:
         """Return the caller's allowed workspace root directories (notes_path, plus shared_folder if configured)."""
@@ -822,6 +842,13 @@ class V7Ops:
                 )
             if first or not path.exists():  # later calls keep judge's edits
                 safe_write_text(notes_root, path, draft_md, encoding="utf-8")
+            if role == "final_gate" and str(self._target(run)["surface_type"]) in ("web", "mobile"):
+                web_pipeline = _surface_module("web", "pipeline")
+                unlocked_overlaps = web_pipeline.unlock_final_gate_evidence_pack(
+                    self.store, str(run["target_id"]), cand, notes_root
+                )
+                if unlocked_overlaps:
+                    out["overlapping_candidates"] = unlocked_overlaps
             who = "Agent 3's" if role == "tiebreaker" else "The draft"
             out["draft"] = (
                 f"{who} report is in {path}. Check it against your own reading and raw evidence, edit it (wording, "
@@ -902,10 +929,19 @@ class V7Ops:
             if verdict == "drop":
                 fields["drop_rule"] = payload.get("rule") or payload.get("drop_rule")
             if (verdict == "drop" or is_fg_hold) and payload.get("duplicate_of") is not None:
-                if self._own_candidate(run, payload["duplicate_of"]) is None:
+                dup_cand = self._own_candidate(run, payload["duplicate_of"])
+                if dup_cand is None:
                     return {"ok": False, "error": f"--duplicate-of {payload['duplicate_of']} isn't a candidate on this target"}
                 if int(payload["duplicate_of"]) == cand_id:
                     return {"ok": False, "error": "--duplicate-of names this candidate itself: name the earlier one it repeats"}
+                if str(dup_cand["status"] or "") == "closed":
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"--duplicate-of {payload['duplicate_of']} points to a closed/dropped candidate; "
+                            "duplicate_of must reference an open, held, or reported candidate"
+                        ),
+                    }
                 fields["duplicate_of"] = int(payload["duplicate_of"])
             report: tuple[str, str] | None = None
             report_path: Path | None = None
@@ -960,9 +996,7 @@ class V7Ops:
                     "no --report attached; final_gate will only see your short candidate story "
                     "(pass --report <notes>/report-<slug>.md)"
                 )
-            budget = self._run_budget_info(run)
-            if budget is not None:
-                out_v["budget"] = budget
+            self._maybe_attach_budget(run, out_v)
             return out_v
 
         workcopy = _surface_module("code", "workcopy")

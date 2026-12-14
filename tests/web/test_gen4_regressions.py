@@ -1184,12 +1184,12 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
         )
 
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""})
-    # 1. candidate add returns server-side budget clock
+    # 1. candidate add hides budget clock for hunters while >15m remain (Turn-83/85 clock hiding)
     c1 = gw.handle_rpc({
         "token": tok, "op": "candidate", "action": "add", "title": "Full Draft Bug",
         "at": ["POST /api/x"], "version": "live", "story": "Short story",
     })
-    assert c1["ok"] is True and "budget" in c1 and c1["budget"]["budget_m"] > 0
+    assert c1["ok"] is True and "budget" not in c1
 
     notes = tmp_cfg.work_dir / tid / "notes" / "web_deep"
     notes.mkdir(parents=True, exist_ok=True)
@@ -1206,7 +1206,7 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
         "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N", "cwe": "CWE-639",
         "report": str(rep1),
     })
-    assert v1["ok"] is True and "warning" not in v1 and "budget" in v1
+    assert v1["ok"] is True and "warning" not in v1 and "budget" not in v1
 
     # Omitting --report warns the hunter clearly
     c2 = gw.handle_rpc({
@@ -1998,10 +1998,10 @@ def test_turn54_unified_budget_helper_exposed_on_authenticated_status_and_candid
     assert 19.8 <= auth_status["budget"]["elapsed_m"] <= 20.5
     assert 64.5 <= auth_status["budget"]["remaining_m"] <= 65.2
 
+    # Turn 85: hunter `candidate list` hides exact budget while remaining > 15m (status remains exact)
     cand_list = gw.handle_rpc({"op": "candidate", "action": "list", "token": tok})
     assert cand_list["ok"] is True
-    assert cand_list["budget"]["budget_m"] == 85.0
-    assert 64.5 <= cand_list["budget"]["remaining_m"] <= 65.2
+    assert "budget" not in cand_list
 
     # 3. compact_brief() hides exact clock while remaining > 15m (preventing mid-run countdown panic)
     #    and coverage._remaining_hunt_minutes() still reports the exact live 85m override

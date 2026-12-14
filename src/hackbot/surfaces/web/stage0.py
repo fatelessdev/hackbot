@@ -1321,7 +1321,12 @@ def collect_live_stage0(
                         obs_url = ""
                 path_shape = str(obs["path_shape"] or "")
                 ct = str(obs["content_type"] or "")
-                if path_shape.startswith("/api/") and path_shape not in discovered_routes:
+                obs_status = int(obs["status"] or 0)
+                if (
+                    path_shape.startswith("/api/")
+                    and path_shape not in discovered_routes
+                    and (200 <= obs_status < 400 or obs_status in (401, 403, 405, 422))
+                ):
                     discovered_routes.append(path_shape)
                 if (path_shape.endswith((".js", ".mjs")) or "javascript" in ct) and obs_url:
                     if checker.check_url(obs_url).allowed and obs_url not in discovered_js_urls:

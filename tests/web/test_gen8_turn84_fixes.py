@@ -395,7 +395,7 @@ def test_t84_archive_flow_scrub_and_events_path(tmp_path: Path) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "evals" / "bbarena-ctf"))
     import run_ctf
 
-    assert run_ctf.DEFAULT_GENERATION == "gen8-v8-turn84"
+    assert run_ctf.DEFAULT_GENERATION == "gen8-v8-turn85"
 
     src_flow = tmp_path / "flow_raw.json.gz"
     dst_flow = tmp_path / "flow_archived.json.gz"

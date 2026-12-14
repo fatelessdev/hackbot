@@ -764,7 +764,7 @@ def test_live_proxy_records_waf_fact_unreliable_and_endpoint_429_cooldown(
         assert r_waf.status_code == 403
 
         obs_429 = store.get_observation(str(r_429.headers.get("X-HB-Flow-Id") or ""))
-        assert obs_429 is not None and int(obs_429["unreliable"]) == 0
+        assert obs_429 is not None and int(obs_429["unreliable"]) == 1
         events = [
             json.loads(line)
             for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines()

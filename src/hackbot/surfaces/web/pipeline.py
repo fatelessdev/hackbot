@@ -9,9 +9,11 @@ import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from hackbot.core import cvss, fs_safe
 from hackbot.core.config import MAX_REPLAYS_PER_DOCKET
+from hackbot.core.flows import load_raw_flow
 from hackbot.core.models import Fact, is_anti_ai_eligible
 from hackbot.core.paths import notes_path, safe_mkdir
 from hackbot.core.redact import redact_body_text, redact_data, redact_headers, redact_text, redact_url
@@ -69,6 +71,178 @@ def _sync_report_cvss_metadata(
     if not lines:
         return markdown
     return f"{body}\n\n## Final Gate Scoring\n" + "\n".join(lines) + "\n"
+
+
+def _same_family_or_model(
+    fg_run: sqlite3.Row | dict[str, Any] | None,
+    rep_run: sqlite3.Row | dict[str, Any] | None,
+) -> tuple[bool, str]:
+    """Return `(is_same, label)` for cross-family final_gate checks.
+
+    Never treats literal `"unknown" == "unknown"` as same-family; falls back to normalized
+    `model_id` equality when `model_family` is missing or `"unknown"`.
+    """
+    if fg_run is None or rep_run is None:
+        return False, ""
+    fg_keys = fg_run.keys() if hasattr(fg_run, "keys") else ()
+    rep_keys = rep_run.keys() if hasattr(rep_run, "keys") else ()
+    fg_fam = str(fg_run["model_family"] or "").strip().lower() if "model_family" in fg_keys else ""
+    rep_fam = str(rep_run["model_family"] or "").strip().lower() if "model_family" in rep_keys else ""
+    if fg_fam and rep_fam and fg_fam != "unknown" and rep_fam != "unknown":
+        return (fg_fam == rep_fam), fg_fam
+    fg_mid = str(fg_run["model_id"] or "").strip().lower() if "model_id" in fg_keys else ""
+    rep_mid = str(rep_run["model_id"] or "").strip().lower() if "model_id" in rep_keys else ""
+    if fg_mid and rep_mid and fg_mid == rep_mid:
+        return True, fg_mid
+    return False, ""
+
+
+def _extract_location_api_prefixes(locations: set[str]) -> set[str]:
+    """Extract specific >=3-segment API path prefixes (e.g. `/api/partner/v1`) for cross-endpoint root-cause overlap."""
+    prefixes: set[str] = set()
+    for loc in locations:
+        raw = str(loc or "").strip()
+        if not raw:
+            continue
+        # Strip leading HTTP method if present (e.g. "GET https://..." or "POST /api/...")
+        parts = raw.split(None, 1)
+        target = parts[1].strip() if len(parts) == 2 and parts[0].upper() in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS") else raw
+        parsed = urlsplit(target)
+        path = parsed.path if parsed.scheme else target.split("?", 1)[0]
+        segs = [s.lower() for s in path.split("/") if s and not s.startswith(":") and not s.startswith("{")]
+        if len(segs) >= 3:
+            # Require a specific multi-segment prefix (skip generic 1-2 segment roots like /api/v1)
+            prefix = "/" + "/".join(segs[:3])
+            host = (parsed.hostname or "").lower()
+            prefixes.add(f"{host}{prefix}" if host else prefix)
+    return prefixes
+
+
+def _extract_cwes_from_verdicts(verdicts: list[sqlite3.Row]) -> set[str]:
+    cwes: set[str] = set()
+    for v in verdicts:
+        raw = str(v["cwe"] or "").strip().upper()
+        if re.fullmatch(r"CWE-\d+", raw):
+            cwes.add(raw)
+    return cwes
+
+
+def _compute_candidate_overlaps(
+    store: HuntStore,
+    target_id: str,
+    cand: sqlite3.Row,
+    proof_flows: list[str],
+    control_flows: list[str],
+    *,
+    extract_flow_objects: Callable[[set[str]], set[str]] | None = None,
+    cand_objs: set[str] | None = None,
+    include_titles: bool = False,
+) -> list[dict[str, Any]]:
+    """Compute structural + cross-endpoint (CWE / API prefix) overlap metadata against sibling candidates.
+
+    Pre-prior (`include_titles=False`): strictly neutral — never includes sibling titles, hunter stories, or verdicts.
+    Post-prior (`include_titles=True`): adds sibling `title` so `final_gate` can evaluate cross-endpoint duplicates.
+    """
+    cid = int(cand["cand_id"])
+    cand_locs = {str(x).strip().lower() for x in safe_json_loads(cand["locations_json"], []) if str(x).strip()}
+    cand_prefixes = _extract_location_api_prefixes(cand_locs)
+    cand_cwes = _extract_cwes_from_verdicts(store.list_verdicts(cid))
+    cand_flows = {str(f).strip() for f in (*proof_flows, *control_flows) if str(f).strip()}
+    eff_cand_objs = cand_objs if cand_objs is not None else (extract_flow_objects(cand_flows) if extract_flow_objects else set())
+    cand_chain_of = {int(x) for x in safe_json_loads(cand["chain_of_json"], []) if str(x).isdigit()}
+
+    overlaps: list[dict[str, Any]] = []
+    for other in store.list_candidates(target_id):
+        ocid = int(other["cand_id"])
+        if ocid == cid:
+            continue
+        ostatus = str(other["status"] or "")
+        olocs = {str(x).strip().lower() for x in safe_json_loads(other["locations_json"], []) if str(x).strip()}
+        shared_locs = sorted(cand_locs & olocs)
+        other_verdicts = store.list_verdicts(ocid)
+        oflows: set[str] = set()
+        for ov in other_verdicts:
+            opa = safe_json_loads(ov["proof_artifacts_json"], {})
+            if isinstance(opa, dict):
+                for fk in ("proof_flows", "control_flows"):
+                    for fid_item in (opa.get(fk) or []):
+                        if str(fid_item).strip():
+                            oflows.add(str(fid_item).strip())
+        shared_flows = sorted(cand_flows & oflows)
+        shared_objs = (
+            sorted(eff_cand_objs & extract_flow_objects(oflows))
+            if (eff_cand_objs and oflows and extract_flow_objects is not None)
+            else []
+        )
+        other_chain_of = {int(x) for x in safe_json_loads(other["chain_of_json"], []) if str(x).isdigit()}
+        chain_relation = (
+            "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
+        )
+        # Cross-endpoint root-cause overlap against active/reported/held siblings (ignore closed/dropped non-bugs)
+        shared_cwes: list[str] = []
+        shared_prefixes: list[str] = []
+        if ostatus != "closed":
+            if cand_cwes:
+                shared_cwes = sorted(cand_cwes & _extract_cwes_from_verdicts(other_verdicts))
+            if cand_prefixes:
+                shared_prefixes = sorted(cand_prefixes & _extract_location_api_prefixes(olocs))
+        if shared_locs or shared_flows or shared_objs or chain_relation or shared_cwes or shared_prefixes:
+            entry: dict[str, Any] = {
+                "cand_id": ocid,
+                "status": ostatus,
+                "locations": sorted(olocs)[:6],
+                **({"title": str(other["title"])} if include_titles else {}),
+                **({"chain_relation": chain_relation} if chain_relation else {}),
+                **({"shared_locations": shared_locs} if shared_locs else {}),
+                **({"shared_flows": shared_flows} if shared_flows else {}),
+                **({"shared_objects": shared_objs[:10]} if shared_objs else {}),
+                **({"shared_cwe": shared_cwes} if shared_cwes else {}),
+                **({"shared_api_prefix": shared_prefixes[:4]} if shared_prefixes else {}),
+            }
+            overlaps.append(entry)
+    return overlaps
+
+
+def unlock_final_gate_evidence_pack(
+    store: HuntStore,
+    target_id: str,
+    cand: sqlite3.Row,
+    fg_notes: Path,
+) -> list[dict[str, Any]]:
+    """Post-prior unlock: refresh `evidence-<cid>.json` with candidate `title`, `locations`,
+    and unlocked sibling titles in `overlapping_candidates` (preserving pre-computed shared_objects)."""
+    from hackbot.core.paths import safe_write_text
+
+    cid = int(cand["cand_id"])
+    sib_titles = {int(r["cand_id"]): str(r["title"]) for r in store.list_candidates(target_id)}
+    pack_file = fg_notes / f"evidence-{cid}.json"
+    unlocked_overlaps: list[dict[str, Any]] = []
+    if pack_file.is_file() and not pack_file.is_symlink():
+        try:
+            pack_doc = json.loads(pack_file.read_text(encoding="utf-8", errors="replace"))
+        except ValueError:
+            pack_doc = None
+        if isinstance(pack_doc, dict):
+            cand_locs = sorted({str(x).strip().lower() for x in safe_json_loads(cand["locations_json"], []) if str(x).strip()})
+            pack_doc["title"] = str(cand["title"])
+            pack_doc["locations"] = cand_locs
+            raw_ovs = pack_doc.get("overlapping_candidates") or []
+            if isinstance(raw_ovs, list):
+                for ov in raw_ovs:
+                    if isinstance(ov, dict):
+                        ov_copy = dict(ov)
+                        ocid = int(ov_copy.get("cand_id") or 0)
+                        if ocid in sib_titles:
+                            ov_copy["title"] = sib_titles[ocid]
+                        unlocked_overlaps.append(ov_copy)
+                pack_doc["overlapping_candidates"] = unlocked_overlaps
+            safe_write_text(
+                fg_notes,
+                pack_file,
+                json.dumps(pack_doc, indent=2, ensure_ascii=True) + "\n",
+                encoding="utf-8",
+            )
+    return unlocked_overlaps
 
 
 def record_web_verdict(
@@ -203,11 +377,8 @@ def record_web_verdict(
             filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""), notifier=notifier)
     same_family_gate = False
     if role == "final_gate":
-        fg_fam = str(run["model_family"] or "").strip().lower()
         rep_run = store.get_run(str(cand["reporter_run_id"])) if cand["reporter_run_id"] else None
-        rep_fam = str(rep_run["model_family"] or "").strip().lower() if rep_run is not None else ""
-        if fg_fam and rep_fam and fg_fam == rep_fam:
-            same_family_gate = True
+        same_family_gate, _sf_label = _same_family_or_model(run, rep_run)
 
     store.append_event(
         "verdict",
@@ -375,44 +546,16 @@ def _build_final_gate_evidence_pack(
     cand_locs = {str(x).strip().lower() for x in safe_json_loads(cand["locations_json"], []) if str(x).strip()}
     cand_flows = {str(f).strip() for f in (*proof_flows, *control_flows) if str(f).strip()}
     cand_objs = _extract_flow_object_ids(cand_flows)
-    cand_chain_of = {int(x) for x in safe_json_loads(cand["chain_of_json"], []) if str(x).isdigit()}
-    overlaps: list[dict[str, Any]] = []
-    for other in store.list_candidates(target_id):
-        ocid = int(other["cand_id"])
-        if ocid == cid:
-            continue
-        olocs = {str(x).strip().lower() for x in safe_json_loads(other["locations_json"], []) if str(x).strip()}
-        shared_locs = sorted(cand_locs & olocs)
-        other_verdicts = store.list_verdicts(ocid)
-        oflows: set[str] = set()
-        for ov in other_verdicts:
-            opa = safe_json_loads(ov["proof_artifacts_json"], {})
-            if isinstance(opa, dict):
-                for fk in ("proof_flows", "control_flows"):
-                    for fid_item in (opa.get(fk) or []):
-                        if str(fid_item).strip():
-                            oflows.add(str(fid_item).strip())
-        shared_flows = sorted(cand_flows & oflows)
-        shared_objs = sorted(cand_objs & _extract_flow_object_ids(oflows)) if (cand_objs and oflows) else []
-        other_chain_of = {int(x) for x in safe_json_loads(other["chain_of_json"], []) if str(x).isdigit()}
-        chain_relation = (
-            "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
-        )
-        if shared_locs or shared_flows or shared_objs or chain_relation:
-            # Zero-trust blind prior: include ONLY neutral structural overlap metadata — never sibling
-            # hunter `attacker_story` (`story_preview`) or verdicts (`latest_verdict`) prior to `hb prior`.
-            overlaps.append(
-                {
-                    "cand_id": ocid,
-                    "title": str(other["title"]),
-                    "status": str(other["status"]),
-                    "locations": sorted(olocs)[:6],
-                    **({"chain_relation": chain_relation} if chain_relation else {}),
-                    **({"shared_locations": shared_locs} if shared_locs else {}),
-                    **({"shared_flows": shared_flows} if shared_flows else {}),
-                    **({"shared_objects": shared_objs[:10]} if shared_objs else {}),
-                }
-            )
+    overlaps = _compute_candidate_overlaps(
+        store,
+        target_id,
+        cand,
+        proof_flows,
+        control_flows,
+        extract_flow_objects=_extract_flow_object_ids,
+        cand_objs=cand_objs,
+        include_titles=False,
+    )
 
     session_secrets = store.active_session_secrets(target_id)
 
@@ -665,10 +808,10 @@ def _build_final_gate_evidence_pack(
             break
     cited_extra_flows = [_load_flow(fid) for fid in cited_extra_ids]
 
+    # Zero-trust blind prior: omit hunter-authored `title` and `locations` pre-prior;
+    # `hb prior` unlocks them in both the JSON response and `evidence-<cid>.json`.
     pack = {
         "cand_id": cid,
-        "title": str(cand["title"]),
-        "locations": sorted(cand_locs),
         "candidate_object_ids": tracked_objs,
         "overlapping_candidates": overlaps,
         "draft_lint": lint_report_text(
@@ -764,26 +907,25 @@ def prepare_final_gate_candidate(
     if oob_hits:
         extras.append(f"OOB hits: {', '.join(oob_hits)}.")
     if overlaps:
-        ov_str = ", ".join(f"cand #{o['cand_id']} ({o['title']})" for o in overlaps[:3])
-        extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check `overlapping_candidates` in `{pack_path}` (do NOT call `hb candidate show` on sibling IDs; all overlap metadata is already in your pack) and use `--duplicate-of` / `--file hold` if not a distinct root cause.")
+        ov_str = ", ".join(f"cand #{o['cand_id']}" for o in overlaps[:5])
+        extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check `overlapping_candidates` in `{pack_path}` (full sibling titles unlock after `hb prior {cid}`; do NOT call `hb candidate show` on sibling IDs; all overlap metadata is already in your pack) and use `--duplicate-of` / `--file hold` if not a distinct root cause.")
     if staged_artifacts:
         extras.append(f"Staged proof artifacts (readable in your notes folder): {', '.join(staged_artifacts)}.")
-    fg_fam = str(fg_run["model_family"] or "").strip().lower() if "model_family" in fg_run.keys() else ""
     rep_run = store.get_run(str(cand["reporter_run_id"])) if cand["reporter_run_id"] else None
-    rep_fam = str(rep_run["model_family"] or "").strip().lower() if (rep_run is not None and "model_family" in rep_run.keys()) else ""
-    if fg_fam and rep_fam and fg_fam == rep_fam:
+    same_family, sf_label = _same_family_or_model(fg_run, rep_run)
+    if same_family:
         store.append_event(
             "final_gate_same_family",
-            {"target_id": target_id, "cand_id": cid, "fg_run_id": str(fg_run["run_id"]), "model_family": fg_fam},
+            {"target_id": target_id, "cand_id": cid, "fg_run_id": str(fg_run["run_id"]), "model_family": sf_label},
         )
         extras.append(
-            f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model family `{fg_fam}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
+            f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model/family `{sf_label}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
         )
     extra_str = (" " + " ".join(extras)) if extras else ""
     label = final_gate_variant_label(cfg, target=store.get_target(target_id))
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
-        f"{prefix}: `{cand['title']}`. Draft report unlocks at `{rep_file}` once you record your blind prior via `hb prior {cid}`.{extra_str} "
+        f"{prefix}. Candidate title, locations, sibling overlap titles, and draft report at `{rep_file}` stay blind until you record your independent prior via `hb prior {cid}`.{extra_str} "
         f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} --stance <real|drop|unsure> --severity <none|low|medium|high|critical> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= {MAX_REPLAYS_PER_DOCKET}` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
         f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check `overlapping_candidates` shared locations/flows/objects and `related_entity_flows`/`value_lineage`), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute; bind every non-None `C`/`I`/`A`/`S:C` metric to a specific observed `flow_id` in your verdict reason), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "

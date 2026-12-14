@@ -125,6 +125,25 @@ def format_lint_errors(result: dict[str, Any]) -> str:
     return f"report failed lint ({len(issues)} issue(s)): " + "; ".join(parts)
 
 
+_SECRET_LINT_KINDS = frozenset({
+    "raw_jwt",
+    "raw_bearer",
+    "raw_cookie",
+    "private_key",
+    "raw_secret_token",
+    "url_credentials",
+})
+
+
+def _mask_lint_match(kind: str, raw: str) -> str:
+    """Mask matched secret values so `draft_lint` / `evidence-N.json` never echo raw credentials."""
+    if kind not in _SECRET_LINT_KINDS:
+        return raw[:80]
+    if len(raw) <= 12:
+        return "[REDACTED_SECRET]"
+    return f"{raw[:6]}...[REDACTED]...{raw[-4:]}"
+
+
 def lint_report_text(
     markdown: str,
     *,
@@ -146,7 +165,7 @@ def lint_report_text(
     for lineno, line in enumerate(lines, 1):
         for kind, pat in _LINT_PATTERNS:
             for m in pat.finditer(line):
-                findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
+                findings.append({"line": lineno, "kind": kind, "match": _mask_lint_match(kind, m.group(0))})
         for sec in clean_secrets:
             if sec in line:
                 findings.append({"line": lineno, "kind": "session_secret", "match": "[REDACTED_SESSION_SECRET]"})

@@ -408,6 +408,7 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     results: list[dict[str, Any]] = []
     success_body_hashes: set[str] = set()
     substantive_success = 0
+    pure_queue_ack_success = 0
     for i, (spec, resp) in enumerate(zip(specs, raw)):
         if isinstance(resp, BaseException):
             results.append({"index": i, "url": spec.url, "method": spec.method, "actor": spec.actor, "error": str(resp)})
@@ -444,7 +445,9 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         bhash = sha256_text(rbody)[:16]
         if 200 <= status < 300:
             success_body_hashes.add(bhash)
-            if not is_silent_noop(spec.method, status, rbody):
+            if _is_pure_queue_ack(rbody):
+                pure_queue_ack_success += 1
+            elif not is_silent_noop(spec.method, status, rbody):
                 substantive_success += 1
         flow_id = _persist_race_flow(
             handler,
@@ -458,7 +461,7 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             resp,
             burst_meta=burst_meta,
             run_id=run_id,
-            unreliable=1 if resp_is_waf else 0,
+            unreliable=1 if (resp_is_waf or status == 429) else 0,
         )
         entry: dict[str, Any] = {
             "index": i,
@@ -480,6 +483,10 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         signals.append(f"RACE_MULTI_SUCCESS:{substantive_success}")
     if len(success_body_hashes) >= 2:
         signals.append(f"RACE_DISTINCT_2XX_BODIES:{len(success_body_hashes)}")
+    status_counts: dict[str, int] = {}
+    for st_code in statuses:
+        k_st = str(st_code)
+        status_counts[k_st] = status_counts.get(k_st, 0) + 1
     primary = specs[0]
     handler.store.append_event(
         "race_burst",
@@ -492,6 +499,7 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             "alpn_protocol": outcome.alpn_protocol,
             "gate_write_us": outcome.gate_write_us,
             "success": len(success),
+            "status_counts": dict(sorted(status_counts.items())),
         },
     )
     err_or_5xx = sum(1 for r in results if ("error" in r) or (int(r.get("status") or 0) >= 500))
@@ -531,6 +539,34 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             f"(statuses={statuses}); fix the request body/schema before racing — this is NOT a valid negative race test"
         )
     return out
+
+
+_PURE_QUEUE_ACK_KEYS = frozenset({"status", "state", "queued", "accepted", "ok", "message"})
+_PURE_QUEUE_ACK_STATES = frozenset({"queued", "accepted", "pending", "enqueued", "scheduled"})
+
+
+def _is_pure_queue_ack(body: str) -> bool:
+    """Return True for generic idempotent async queue acknowledgements (e.g. `{"status":"queued"}`)
+    that carry no unique job/receipt/object identifier or state mutation payload."""
+    s = (body or "").strip()
+    if not s.startswith("{") or len(s) > 256:
+        return False
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return False
+    if not isinstance(obj, dict) or not obj:
+        return False
+    low_keys = {str(k).lower() for k in obj.keys()}
+    if not low_keys.issubset(_PURE_QUEUE_ACK_KEYS):
+        return False
+    for k, v in obj.items():
+        lk = str(k).lower()
+        if lk in ("status", "state") and isinstance(v, str) and v.strip().lower() in _PURE_QUEUE_ACK_STATES:
+            return True
+        if lk in ("queued", "accepted") and v is True:
+            return True
+    return False
 
 
 async def _mock_transport_burst(transport: Any, specs: list[_RaceRequestSpec]) -> _BurstOutcome:

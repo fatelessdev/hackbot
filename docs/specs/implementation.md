@@ -123,7 +123,7 @@ hb hq default-variant <solo|relay|template-1>
 hb hq verify-policy <target_id> --status allowed|restricted|prohibited|unknown [--policy-file policy.txt] [--policy-text "..."]
 
 # Manage multi-actor sessions (works inside agent sandbox via gateway AND on host)
-hb session set [target_id] <actor> [--cookies-json '{"session":"..."}'] [-H "Authorization: Bearer ..."]
+hb session set [target_id] <actor> [--cookies-stdin] [-H "Authorization: Bearer ..."]
 hb session list [--target <target_id>]
 hb session check [target_id] [--actor <actor>]
 

@@ -987,6 +987,7 @@ class WebScopeProxy:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(info, indent=2, sort_keys=True))
         os.chmod(state_file, 0o600)
+        eff_host_rps = self.cfg.effective_host_rps(self.program_max_rps)
         self.store.append_event(
             "web_proxy_started",
             {
@@ -994,9 +995,20 @@ class WebScopeProxy:
                 "proxy_url": self.url,
                 "control_socket": str(self.control_socket_path),
                 "pid": os.getpid(),
+                "program_max_rps": self.program_max_rps,
+                "effective_host_rps": eff_host_rps,
+                "vpn_mode": self.cfg.vpn_mode,
                 "upstream_transport": upstream_summary,
             },
         )
+        if self.program_max_rps > eff_host_rps + 1e-6:
+            log.info(
+                "web_proxy_rps_clamped target=%s program_max_rps=%.2f effective_host_rps=%.2f vpn_mode=%s",
+                self.target_id,
+                self.program_max_rps,
+                eff_host_rps,
+                self.cfg.vpn_mode,
+            )
         if not self.upstream_transport.upstream_verify_tls:
             log.warning("web_proxy_insecure_tls target=%s upstream_verify_tls=False", self.target_id)
             self.store.append_event(
@@ -1367,7 +1379,7 @@ class WebScopeProxy:
                     return (
                         out,
                         actor,
-                        f"session_not_set: actor {actor!r} has no stored session; run `hb session set {actor} --cookies-json '...'` first",
+                        f"session_not_set: actor {actor!r} has no stored session; run `hb session import {actor} --from-flow <flow_id>` or `hb session set {actor} --cookies-stdin` first",
                     )
             else:
                 if str(sess["status"] if "status" in sess.keys() else "valid") == "expired":
@@ -2217,7 +2229,7 @@ class WebScopeProxy:
             resp_body=resp_body,
             auth_override=has_auth_override,
             run_id=run_id,
-            unreliable=1 if is_waf else 0,
+            unreliable=1 if (is_waf or status == 429) else 0,
         )
 
         # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id, high-signal markers & semantic deltas!

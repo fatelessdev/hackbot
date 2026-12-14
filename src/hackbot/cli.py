@@ -590,6 +590,8 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                 run_id=run_id,
                 transcript_path=hook.get("transcript_path"),
             )
+            inv_obj = result.get("inventory") if isinstance(result.get("inventory"), dict) else {}
+            unread_total = int(inv_obj.get("unread_total", len(result.get("unread") or [])))
             if result.get("block"):
                 store.append_event(
                     "coverage_block",
@@ -599,6 +601,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                         "role": role,
                         "run_id": run_id,
                         "unread": len(result.get("unread") or []),
+                        "unread_total": unread_total,
                         "open_todos": len(result.get("open_todos") or []),
                     },
                 )
@@ -614,6 +617,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                     "role": role,
                     "run_id": run_id,
                     "unread": len(result.get("unread") or []),
+                    "unread_total": unread_total,
                     "open_todos": len(result.get("open_todos") or []),
                 },
             )

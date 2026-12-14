@@ -447,6 +447,10 @@ class HackbotConfig:
     )
     # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
     def script_mode_for(self, role: str, web_variant: str | None = None) -> str:
+        # Verification / judging roles execute short linear read+prior+verdict flows where script_only
+        # adds pre-call JS contract friction without batching benefit; always run them in direct tool mode.
+        if role in ("final_gate", "verifier", "checker", "tiebreaker"):
+            return "off"
         if role in ("cartographer", "web_broad"):
             return "on"
         if role == "web_deep":

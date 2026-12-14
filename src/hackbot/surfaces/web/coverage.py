@@ -426,23 +426,35 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     # (e.g., an actor legitimately lacking a seeded resource or hitting a role/validation gate)
     # against ALREADY-discovered `probed_groups`, counting both actor coverage and route-group
     # probe depth so Stop gates never loop forever on a 1x-200 + Nx-404/422 shallow route.
+    expired_actors: set[str] = {
+        str(r["actor_profile"] or "").strip().lower()
+        for r in store.conn.execute(
+            "SELECT actor_profile FROM sessions WHERE target_id = ? AND LOWER(COALESCE(status, '')) = 'expired'",
+            (target_id,),
+        ).fetchall()
+        if str(r["actor_profile"] or "").strip()
+    }
     for obs in store.conn.execute(
         """
-        SELECT actor_profile, path_shape, COUNT(*) AS hit_count
+        SELECT actor_profile, path_shape, status, COUNT(*) AS hit_count
         FROM observations
         WHERE target_id = ?
           AND unreliable = 0
           AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
           AND LOWER(COALESCE(actor_profile, '')) NOT IN ('', 'recon')
           AND status IN (401, 404, 405, 422)
-        GROUP BY actor_profile, path_shape
+        GROUP BY actor_profile, path_shape, status
         """,
         (target_id,),
     ).fetchall():
         actor = str(obs["actor_profile"] or "").lower()
         path = str(obs["path_shape"] or "")
+        obs_status = int(obs["status"] or 0)
         hit_count = int(obs["hit_count"] or 0)
         if not actor or not _is_meaningful_route(path):
+            continue
+        # Never credit HTTP 401 from an expired/dead session as live route coverage.
+        if obs_status == 401 and actor in expired_actors:
             continue
         grp = _route_group(path)
         if grp in probed_groups:
@@ -520,15 +532,16 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
 
     _GATE_PATH_TOKEN_RE = re.compile(r"/[A-Za-z0-9_.:@%+-]+(?:/[A-Za-z0-9_.:@%+-]+)*")
 
+    _GATE_ALL_ACTORS_RE = re.compile(
+        r"\b(?:all actors|all roles|all accounts|unauth\s*\+\s*auth|every actor|global gate|public(?:ly)?|any actor)\b",
+        re.I,
+    )
+
     def _gate_fact_covers(grp: str, actor: str | None = None) -> bool:
         g_low = grp.lower()
         a_low = actor.lower() if actor else None
         g_pat = re.compile(rf"(?<![A-Za-z0-9_/:.-]){re.escape(g_low)}(?![A-Za-z0-9_/-])")
         a_pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(a_low)}(?![A-Za-z0-9_])") if a_low else None
-        actor_pats = [
-            re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ca)}(?![A-Za-z0-9_])")
-            for ca in configured_actors
-        ]
         for summary in gate_fact_summaries:
             matched_grp = bool(g_pat.search(summary))
             if not matched_grp:
@@ -541,7 +554,7 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
                 continue
             if a_pat is None:
                 return True
-            if a_pat.search(summary) or not any(cp.search(summary) for cp in actor_pats):
+            if a_pat.search(summary) or _GATE_ALL_ACTORS_RE.search(summary):
                 return True
         return False
 
@@ -571,6 +584,13 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     unread.extend(f"route_actor:{ra}" for ra in untouched_route_actors[:25])
     unread.extend(f"graphql:{op}" for op in untouched_graphql_ops[:25])
     unread.extend(f"js:{b}" for b in untouched_js_bundles[:25])
+    unread_total = (
+        len(untouched_hosts)
+        + len(untouched_groups)
+        + len(untouched_route_actors)
+        + len(untouched_graphql_ops)
+        + len(untouched_js_bundles)
+    )
 
     return {
         "discovered_hosts": sorted(discovered_hosts),
@@ -593,6 +613,7 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
         "untouched_actors": untouched_actors,
         "untouched_route_actors": untouched_route_actors,
         "unread": unread,
+        "unread_total": unread_total,
     }
 
 

@@ -643,6 +643,30 @@ def evaluate_web_hunter_steer(
     # Evaluated BEFORE fixation steer caps and cooldowns so final wrap-up time is revealed cleanly once <= 15m remain.
     if budget_min is not None:
         remaining_s = (budget_min * 60.0) - elapsed_s
+        # If a live SIGUSR1 / override budget extension pushed remaining time back above the reveal window
+        # AFTER `low_budget_checkpoint` already fired, clear the flag and explicitly tell the hunter not to
+        # wrap up on the stale countdown.
+        if state.get("low_budget_steered") and remaining_s > (LOW_BUDGET_REMAINING_SECONDS + 120.0):
+            state["low_budget_steered"] = False
+            ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
+            untouched = inventory_web_surface(store, tid).get("unread") or []
+            sample_flow = _latest_flow_id(store, tid, since_iso=run_start_iso, until_iso=now_iso, run_id=rid)
+            prompt = _format_steer_prompt(
+                headline=(
+                    "Hunt budget has been extended — disregard any earlier low-budget warning, "
+                    "do NOT wrap up early, and continue testing your highest-leverage untested seams."
+                ),
+                elapsed_min=elapsed_s / 60.0,
+                budget_min=budget_min,
+                total_obs=total_obs,
+                cands_total=cands_total,
+                facts_total=facts_total,
+                ok_eps=ok_eps,
+                untouched=list(untouched),
+                sample_flow_id=sample_flow,
+                reveal_time=False,
+            )
+            return "budget_extended", prompt
         if (
             budget_min >= 30
             and 0.0 < remaining_s <= LOW_BUDGET_REMAINING_SECONDS
