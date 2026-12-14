@@ -1,4 +1,4 @@
-"""Multi-format CLI scope importer (Burp Suite JSON, OpenAPI 2.0/3.x JSON/YAML, Postman v2.x, HAR, URL lists)."""
+"""Multi-format CLI scope importer (Burp Suite JSON, OpenAPI 2.0/3.x JSON/YAML, Postman v2.x, HAR, GraphQL introspection/SDL, URL lists)."""
 
 from __future__ import annotations
 
@@ -9,15 +9,30 @@ from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
-import yaml
-
-SUPPORTED_IMPORT_FORMATS: tuple[str, ...] = ("auto", "burp", "openapi", "postman", "har", "urls")
+SUPPORTED_IMPORT_FORMATS: tuple[str, ...] = ("auto", "burp", "openapi", "postman", "har", "graphql", "urls")
 
 _BURP_OPT_SUBDOMAIN_RE = re.compile(r"^(?:\(\?:|\()(?:\.\+|\.\*)\\\.\)\?(.+)$")
 _BURP_REQ_SUBDOMAIN_RE = re.compile(r"^(?:\.\*|\.\+|\[[^\]]+\]\+)\\\.(.+)$")
 _UNREPRESENTABLE_REGEX_RE = re.compile(r"[()[\]{}|+\\]")
 _TEMPLATE_VAR_RE = re.compile(r"\{\{([^{}]+)\}\}")
 _OPENAPI_VAR_RE = re.compile(r"\{([^{}]+)\}")
+_GRAPHQL_SDL_RE = re.compile(
+    r"^\s*(?:"
+    r"schema\s*(?:@[^{]*)?\{"
+    r"|(?:extend\s+)?type\s+(?:Query|Mutation|Subscription)\b[^{]*\{"
+    r"|(?:extend\s+)?(?:type|input|interface|enum)\s+[A-Za-z_]\w*\s*(?:implements\s+[^{]+)?(?:@[^{]*)?\{"
+    r")",
+    re.MULTILINE,
+)
+_GRAPHQL_COMMENT_URL_RE = re.compile(
+    r"^\s*#\s*(?:endpoint|url|server|base[_-]?url|graphql[_-]?endpoint)\s*[:=]\s*(https?://[^\s#\"'<>]+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_GRAPHQL_DIRECTIVE_URL_RE = re.compile(
+    r"@(?:server|endpoint|graphql|http)\s*\([^)]*(?:url|base[_-]?url|baseURL|endpoint)\s*:\s*\"(https?://[^\"]+)\"",
+    re.IGNORECASE,
+)
+_GRAPHQL_URL_KEYS = ("endpoint", "url", "server", "servers", "endpoints")
 
 
 @dataclass(slots=True)
@@ -477,11 +492,114 @@ def _parse_urls(text: str, source: str = "") -> ScopeImportResult:
     )
 
 
+def _is_graphql_introspection(data: dict[str, Any]) -> bool:
+    if isinstance(data.get("__schema"), dict):
+        return True
+    inner = data.get("data")
+    if isinstance(inner, dict) and isinstance(inner.get("__schema"), dict):
+        return True
+    return False
+
+
+def _looks_like_graphql_sdl(text: str) -> bool:
+    return bool(_GRAPHQL_SDL_RE.search(text))
+
+
+def _collect_graphql_urls(value: Any, inc: list[str], warnings: list[str]) -> None:
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return
+        norm = _normalize_url_with_path(raw)
+        if norm:
+            inc.append(norm)
+        else:
+            warnings.append(f"skipped non-HTTP GraphQL endpoint URL: {raw!r}")
+    elif isinstance(value, dict):
+        for key in ("url", "endpoint"):
+            if key in value:
+                _collect_graphql_urls(value[key], inc, warnings)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_graphql_urls(item, inc, warnings)
+
+
+def _parse_graphql_dict(data: dict[str, Any], source: str = "") -> ScopeImportResult:
+    if not _is_graphql_introspection(data):
+        raise ValueError("GraphQL introspection JSON must contain '__schema' or 'data.__schema'")
+    warnings: list[str] = []
+    inc: list[str] = []
+
+    containers: list[dict[str, Any]] = [data]
+    for nested_key in ("data", "extensions", "__schema"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+            if nested_key == "data" and isinstance(nested.get("__schema"), dict):
+                containers.append(nested["__schema"])
+
+    for container in containers:
+        for key in _GRAPHQL_URL_KEYS:
+            if key in container:
+                _collect_graphql_urls(container[key], inc, warnings)
+
+    deduped = _dedupe(inc)
+    if not deduped:
+        warnings.append(
+            "GraphQL schema omits a base/endpoint URL; supply an in-scope --url or another spec with origins"
+        )
+    return ScopeImportResult(
+        format="graphql",
+        include=deduped,
+        exclude=[],
+        warnings=warnings,
+        source=source,
+        formats=["graphql"],
+    )
+
+
+def _parse_graphql_sdl(text: str, source: str = "") -> ScopeImportResult:
+    if not _looks_like_graphql_sdl(text):
+        raise ValueError(f"failed to parse graphql scope input{f' ({source})' if source else ''}")
+    warnings: list[str] = []
+    inc: list[str] = []
+
+    for m in _GRAPHQL_COMMENT_URL_RE.finditer(text):
+        norm = _normalize_url_with_path(m.group(1))
+        if norm:
+            inc.append(norm)
+        else:
+            warnings.append(f"skipped non-HTTP GraphQL endpoint URL: {m.group(1)!r}")
+
+    for m in _GRAPHQL_DIRECTIVE_URL_RE.finditer(text):
+        norm = _normalize_url_with_path(m.group(1))
+        if norm:
+            inc.append(norm)
+        else:
+            warnings.append(f"skipped non-HTTP GraphQL endpoint URL: {m.group(1)!r}")
+
+    deduped = _dedupe(inc)
+    if not deduped:
+        warnings.append(
+            "GraphQL schema omits a base/endpoint URL; supply an in-scope --url or another spec with origins"
+        )
+    return ScopeImportResult(
+        format="graphql",
+        include=deduped,
+        exclude=[],
+        warnings=warnings,
+        source=source,
+        formats=["graphql"],
+    )
+
+
 def _detect_dict_format(data: dict[str, Any]) -> str | None:
     if isinstance(data.get("log"), dict) and isinstance(data["log"].get("entries"), list):
         return "har"
     if "openapi" in data or "swagger" in data:
         return "openapi"
+    if _is_graphql_introspection(data):
+        return "graphql"
     if isinstance(data.get("target"), dict) and isinstance(data["target"].get("scope"), dict):
         return "burp"
     if isinstance(data.get("scope"), dict) and (
@@ -506,6 +624,8 @@ def _load_structured(text: str, *, allow_yaml: bool = True) -> dict[str, Any] | 
     except ValueError:
         if not allow_yaml:
             return None
+    import yaml
+
     try:
         parsed_yaml = yaml.safe_load(text)
         return parsed_yaml if isinstance(parsed_yaml, dict) else None
@@ -522,6 +642,12 @@ def import_scope_text(text: str, *, fmt: str = "auto", source: str = "") -> Scop
     if clean_fmt == "urls":
         return _parse_urls(text, source=source)
 
+    if clean_fmt == "graphql":
+        data = _load_structured(text, allow_yaml=False)
+        if data is not None:
+            return _parse_graphql_dict(data, source=source)
+        return _parse_graphql_sdl(text, source=source)
+
     if clean_fmt == "auto":
         data = _load_structured(text, allow_yaml=True)
         if data is not None:
@@ -534,6 +660,10 @@ def import_scope_text(text: str, *, fmt: str = "auto", source: str = "") -> Scop
                 return _parse_postman(data, source=source)
             if detected == "har":
                 return _parse_har(data, source=source)
+            if detected == "graphql":
+                return _parse_graphql_dict(data, source=source)
+        if _looks_like_graphql_sdl(text):
+            return _parse_graphql_sdl(text, source=source)
         return _parse_urls(text, source=source)
 
     allow_yaml = clean_fmt == "openapi"

@@ -492,9 +492,11 @@ def test_turn62_prompts_and_skills_parity() -> None:
     assert "hb obs jwt" in gate_blob
 
     # Verify all web skills stay strictly within Droid budgets (<=200 char desc, <=55 core / <=30 micro lines)
-    skills_dir = Path("/home/fate1ess/hackbot/skills")
+    skills_dir = Path(__file__).resolve().parents[2] / "skills"
     core_skills = {"bb-web-hunt", "bb-web-verify", "bb-web-chain"}
-    for md in sorted(skills_dir.glob("bb-web-*/SKILL.md")):
+    skill_files = sorted(skills_dir.glob("bb-web-*/SKILL.md"))
+    assert len(skill_files) >= 8, f"Expected >= 8 web skills under {skills_dir}, found {len(skill_files)}"
+    for md in skill_files:
         text = md.read_text(encoding="utf-8")
         lines = text.splitlines()
         cap = 55 if md.parent.name in core_skills else 30
