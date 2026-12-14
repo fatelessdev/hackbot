@@ -2019,6 +2019,19 @@
 - **External Check — PASS:**
   - **PASS:** `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q tests/test_architecture_boundaries.py tests/test_spec_parity.py` and full `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q` pass on a clean checkout with `0` failures, `0` hardcoded author paths, `>= 8` web skills validated in `test_turn62_hardening.py`, and `0` host DB touches.
   - **FAIL:** Any clean-checkout failure, any hardcoded `/home/fate1ess` literal in `tests/`, any `set_config(None)` outside `tests/conftest.py`, or any `get_config().db_path` escaping pytest `basetemp`.
+## Turn 86 — JS Auto-Mirror Raw URL Resolution, Crawl `js_urls` Sidecar Persistence & `js_extract --diff-prev`
+
+- **Primary Evidence:**
+  1. `src/hackbot/surfaces/web/js_intel.py` (`_mirror`) hardcoded `f"https://{obs['host']}{obs['path_shape']}"` and checked `"javascript" in ct` case-sensitively, breaking HTTP targets, parameterized script paths (`:num`, `:uuid`, `:hex`), and mixed-case `Content-Type` headers.
+  2. `src/hackbot/surfaces/web/crawl.py` (`crawl_authenticated`) collected `discovered_js` only in memory without persisting it to a twin sidecar for `js_intel._mirror()` auto-discovery.
+  3. `src/hackbot/surfaces/web/js_intel.py` (`extract_async`) ignored `payload.get("diff_prev")` forwarded by `src/hackbot/cli.py`.
+- **Changes Applied:**
+  1. **`core/store.py` & `surfaces/web/crawl.py`:** Added `"js_urls"` to `TWIN_KINDS` and persisted non-empty `discovered_js` via `handler.store.merge_twin_sidecar(program_id, "js_urls", discovered_js)`.
+  2. **`surfaces/web/js_intel.py` (`_mirror`):** Lowercased `obs["content_type"]` before `"javascript"` matching, resolved raw recorded `url` from gzipped flow archives via `load_raw_flow(obs["flow_file_ref"])` (skipping missing/unreadable entries whose `path_shape` contains `PATH_PLACEHOLDERS`), and merged persisted `js_urls` twin sidecar entries into auto-discovery when callers omit explicit `url`/`urls`.
+  3. **`surfaces/web/js_intel.py` (`extract_async`):** Read prior `<shared>/evidence-index.json` via `read_evidence_index(..., root=shared)` before `_persist_extract_outputs` when `diff_prev` is true, returning newly added `routes`, `graphql_ops`, `sink_tags`, and `secrets` under `diff` (treating all extracted items as newly added when no prior index exists).
+- **External Check — PASS:**
+  - **PASS:** `tests/web/test_spa_analyzer.py` (HTTP/parameterized raw URL auto-mirroring, mixed-case `Content-Type`, corrupt placeholder flow skip, crawl-to-mirror `js_urls` sidecar handoff, and `extract_async` `diff_prev=True` first/repeat/incremental runs), `tests/core/test_twin_isolation.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with `0` failures.
+  - **FAIL:** Any `:num`/`:uuid`/`:hex` placeholder URL requested by `_mirror`, any dropped `discovered_js` after crawl, any ignored `diff_prev=True` flag, or any twin-isolation/boundary/spec-parity violation.
 
 ---
 ## External Check (Pass / Fail Criterion)

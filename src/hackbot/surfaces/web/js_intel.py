@@ -22,10 +22,11 @@ from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 from hackbot.core import fs_safe
+from hackbot.core.flows import load_raw_flow
 from hackbot.core.paths import SafePathError, safe_check_existing_path, safe_mkdir, safe_write_text
-from hackbot.core.util import sha256_text
+from hackbot.core.util import PATH_PLACEHOLDERS, sha256_text
 from hackbot.surfaces.web import spa_analyzer
-from hackbot.surfaces.web.evidence_index import merge_evidence_index
+from hackbot.surfaces.web.evidence_index import merge_evidence_index, read_evidence_index
 from hackbot.surfaces.web.spa_analyzer import (
     SPA_SOURCE_SUFFIXES,
     reconstruct_graphql,
@@ -48,6 +49,14 @@ _secret_entry = spa_analyzer.secret_entry
 _SOURCEMAP_LINE_RE = re.compile(r"^[ \t]*//[#@][ \t]*sourceMappingURL=([^\s'\"`]+)", re.M)
 _SOURCEMAP_BLOCK_RE = re.compile(r"/\*[#@][ \t]*sourceMappingURL=([^\s*]+)\s*\*/")
 _MAX_INLINE_SOURCEMAP_BYTES = 8 * 1024 * 1024
+_PLACEHOLDER_SEGMENTS = frozenset(PATH_PLACEHOLDERS)
+
+
+def _has_path_placeholder(path: str) -> bool:
+    for seg in (path or "").split("?", 1)[0].split("/"):
+        if seg in _PLACEHOLDER_SEGMENTS:
+            return True
+    return False
 
 
 def _decode_inline_sourcemap(data_uri: str) -> str | None:
@@ -222,6 +231,7 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
         jsdir = safe_mkdir(shared, shared / "js")
     except SafePathError as exc:
         return {"ok": False, "error": str(exc)}
+    _prog, _tgt, checker = handler._scope_checker_for_target(target_id)
     urls: list[str] = []
     if isinstance(payload.get("urls"), list) and payload["urls"]:
         urls.extend(str(u) for u in payload["urls"] if str(u).strip())
@@ -232,10 +242,15 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
             if not (200 <= int(obs["status"] or 0) < 300):
                 continue
             path = str(obs["path_shape"] or "")
-            ct = str(obs["content_type"] or "")
-            if path.endswith(".js") or path.endswith(".mjs") or "javascript" in ct:
-                urls.append(f"https://{obs['host']}{obs['path_shape']}")
-    _prog, _tgt, checker = handler._scope_checker_for_target(target_id)
+            ct = str(obs["content_type"] or "").lower()
+            if path.lower().endswith((".js", ".mjs")) or "javascript" in ct:
+                raw_url = str(load_raw_flow(obs["flow_file_ref"]).get("url") or "").strip()
+                if raw_url:
+                    urls.append(raw_url)
+                elif not _has_path_placeholder(path) and obs["host"]:
+                    urls.append(f"https://{obs['host']}{path}")
+        program_id = str(_prog["program_id"]) if _prog is not None else str(_tgt["program_id"])
+        urls.extend(handler.store.read_twin_sidecar(program_id, "js_urls"))
     verify_pub: Callable[[str], None] | None = None
     if not getattr(handler, "allow_local_fixture_scope", False):
         from hackbot.core.net import verify_resolved_host_public
@@ -373,6 +388,55 @@ def _persist_extract_outputs(
     merge_evidence_index(idx_path, index_updates, root=shared)
 
 
+def _secret_key(item: Any) -> str:
+    if isinstance(item, str):
+        return f"s:{item.strip()}"
+    try:
+        return "j:" + json.dumps(item, sort_keys=True, ensure_ascii=True)
+    except TypeError:
+        return f"r:{item!r}"
+
+
+def _compute_extract_diff(
+    prev_idx: dict[str, Any],
+    *,
+    api_paths: list[str],
+    graphql_ops: list[dict[str, str]],
+    sink_tags: list[str],
+    secrets: list[Any],
+) -> dict[str, list[Any]]:
+    prev_routes = {str(r).strip() for r in (prev_idx.get("routes") or []) if str(r).strip()}
+    cur_routes = {str(r).strip() for r in api_paths if str(r).strip()}
+
+    prev_gql = {str(g).strip() for g in (prev_idx.get("graphql_ops") or []) if str(g).strip()}
+    cur_gql = {
+        f"{o['type']} {o['name']}".strip()
+        for o in graphql_ops
+        if isinstance(o, dict) and (o.get("type") or o.get("name"))
+    }
+
+    prev_sinks = {str(s).strip() for s in (prev_idx.get("sink_tags") or []) if str(s).strip()}
+    cur_sinks = {str(s).strip() for s in sink_tags if str(s).strip()}
+
+    prev_secret_keys = {_secret_key(s) for s in (prev_idx.get("secrets") or []) if s is not None}
+    new_secrets: list[Any] = []
+    seen_secret_keys: set[str] = set()
+    for s in secrets:
+        if s is None:
+            continue
+        sk = _secret_key(s)
+        if sk not in prev_secret_keys and sk not in seen_secret_keys:
+            seen_secret_keys.add(sk)
+            new_secrets.append(s)
+
+    return {
+        "routes": sorted(cur_routes - prev_routes),
+        "graphql_ops": sorted(cur_gql - prev_gql),
+        "sink_tags": sorted(cur_sinks - prev_sinks),
+        "secrets": new_secrets,
+    }
+
+
 async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     t = handler.store.get_target(target_id)
@@ -415,7 +479,18 @@ async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload:
         "event_listeners_count": len(analysis["event_listeners"]),
         "unknowns": unknowns,
     }
+    diff_prev = bool(payload.get("diff_prev"))
+    diff_payload: dict[str, list[Any]] | None = None
     try:
+        if diff_prev:
+            prev_idx = await asyncio.to_thread(read_evidence_index, idx_path, root=shared)
+            diff_payload = _compute_extract_diff(
+                prev_idx,
+                api_paths=api_paths,
+                graphql_ops=graphql_ops,
+                sink_tags=list(analysis["sink_tags"]),
+                secrets=secrets,
+            )
         await asyncio.to_thread(
             _persist_extract_outputs,
             handler,
@@ -430,7 +505,7 @@ async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload:
     except SafePathError as exc:
         return {"ok": False, "error": str(exc)}
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "summary": {
             "files_scanned": analysis["files_scanned"],
@@ -446,6 +521,9 @@ async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload:
         "evidence_index": str(idx_path),
         "unknowns": unknowns,
     }
+    if diff_payload is not None:
+        result["diff"] = diff_payload
+    return result
 
 
 def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
