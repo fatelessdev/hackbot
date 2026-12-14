@@ -36,6 +36,16 @@ local CAMPAIGN_MODES = {
 	{ value = "vdp", label = "VDP" },
 }
 
+local IMPORT_FORMATS = {
+	{ value = "auto", label = "Auto" },
+	{ value = "openapi", label = "OpenAPI" },
+	{ value = "postman", label = "Postman" },
+	{ value = "har", label = "HAR" },
+	{ value = "graphql", label = "GraphQL" },
+	{ value = "burp", label = "Burp" },
+	{ value = "urls", label = "URLs" },
+}
+
 local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
 end
@@ -83,6 +93,8 @@ return function(zeron: any, hb: any, P: any): any
 		local m_handle = ui.use_state("")
 		local m_platform = ui.use_state("yeswehack")
 		local m_urls = ui.use_state("")
+		local m_import_files = ui.use_state("")
+		local m_import_format = ui.use_state("auto")
 		local m_excludes = ui.use_state("")
 		local m_headers = ui.use_state("")
 		local m_mode = ui.use_state("bounty")
@@ -188,12 +200,13 @@ return function(zeron: any, hb: any, P: any): any
 			end
 			local handle = trim(m_handle:peek())
 			local urls = split_lines(m_urls:peek())
+			local import_files = split_lines(m_import_files:peek())
 			if handle == "" then
 				m_err:set("Enter a target handle.")
 				return
 			end
-			if #urls == 0 then
-				m_err:set("Enter at least one in-scope URL or domain.")
+			if #urls == 0 and #import_files == 0 then
+				m_err:set("Enter at least one in-scope URL or domain, or attach a spec file.")
 				return
 			end
 			local rps_text = trim(m_rps:peek())
@@ -219,6 +232,14 @@ return function(zeron: any, hb: any, P: any): any
 			for _, u in urls do
 				table.insert(args, "--url")
 				table.insert(args, u)
+			end
+			if #import_files > 0 then
+				for _, spec_path in import_files do
+					table.insert(args, "--import-file")
+					table.insert(args, spec_path)
+				end
+				table.insert(args, "--import-format")
+				table.insert(args, m_import_format:peek())
 			end
 			for _, ex in split_lines(m_excludes:peek()) do
 				table.insert(args, "--exclude")
@@ -607,16 +628,23 @@ return function(zeron: any, hb: any, P: any): any
 							w_full = true,
 							gap = "$zeron.space.hair",
 							P.name_text("Custom web target"),
-							Text { "Enter one or more in-scope base URLs or domains. Nothing starts until you press Start.", style = "caption", tone = "tertiary", wrap = true },
+							Text { "Enter in-scope base URLs/domains and/or attach OpenAPI, Postman, HAR, GraphQL, or Burp spec files. Nothing starts until you press Start.", style = "caption", tone = "tertiary", wrap = true },
 						},
 						TextField { value = m_handle, placeholder = "acme-staging", label = "Handle", w_full = true },
 						choice_row("Platform", m_platform, MANUAL_PLATFORMS),
 						ui.column {
 							w_full = true,
 							gap = "$space.1",
-							Text { "In-scope URLs (one per line)", style = "caption", tone = "secondary" },
+							Text { "In-scope URLs (one per line; optional when spec files are attached)", style = "caption", tone = "secondary", wrap = true },
 							TextArea { value = m_urls, placeholder = "https://app.example.com\nhttps://api.example.com", rows = 4, w_full = true },
 						},
+						ui.column {
+							w_full = true,
+							gap = "$space.1",
+							Text { "API / scope spec files (optional, one local path per line)", style = "caption", tone = "secondary", wrap = true },
+							TextArea { value = m_import_files, placeholder = "/path/to/openapi.yaml\n/path/to/collection.postman_collection.json\n/path/to/schema.graphql", rows = 3, w_full = true },
+						},
+						choice_row("Spec format", m_import_format, IMPORT_FORMATS),
 						ui.column {
 							w_full = true,
 							gap = "$space.1",

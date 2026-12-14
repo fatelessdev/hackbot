@@ -2008,6 +2008,13 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## Turn 86 — HQ Manual Web API Spec Drop & GraphQL Scope Import
+
+- **Decision:** Wired repeatable API/scope spec file paths (`m_import_files`) and format selection (`m_import_format`, `IMPORT_FORMATS` = `auto`, `openapi`, `postman`, `har`, `graphql`, `burp`, `urls`) into `hq-plugin/add_target.luau` (`manual_tab()` and `submit_manual()`), allowing empty raw URLs when spec files are attached and forwarding `--import-file` / `--import-format` to `hb hq add-web`. Added GraphQL introspection JSON (`__schema` / `data.__schema`) and SDL (`schema`, `type Query|Mutation|Subscription`) parsing to `src/hackbot/surfaces/web/scope_import.py` (`SUPPORTED_IMPORT_FORMATS`) and wired `SUPPORTED_IMPORT_FORMATS` into `src/hackbot/cli.py` (`hq add-web` and `scope test`). Kept `WebDriver.register_target()` anti-AI policy verification, `prohibited` refusal, and `approved_scope_hash` calculation unchanged.
+- **External Check — PASS:**
+  - **PASS:** `TMPDIR=/tmp pytest -p no:cacheprovider -q tests/runtime/test_hq.py tests/web/test_scope_import_and_cli.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with `0` failures; `hq-plugin/add_target.luau` starts with `--!strict`, uses only `@ds/*` components and `$space.*` tokens, wires `--import-file`/`--import-format` with empty-URL support when spec files exist; GraphQL introspection JSON and SDL imports verify `approved_scope_hash`, emit omission warnings when base URLs are absent, fail cleanly without DB writes when no origins exist, and preserve anti-AI `prohibited` refusal; `hb` zipapp builds and exposes `graphql` in `hb hq add-web --help` and `hb scope test --help`.
+  - **FAIL:** Any regression in existing tests, any bypass of anti-AI refusal or `approved_scope_hash`, or any missing `graphql` choice in CLI or HQ Luau plugin.
+
 ---
 ## External Check (Pass / Fail Criterion)
 
