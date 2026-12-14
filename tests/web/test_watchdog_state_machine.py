@@ -326,203 +326,189 @@ def test_run_id_populated_across_gateway_proxy_race_and_browse(store: HuntStore,
     assert waf_row["run_id"] == rid
 
 
-# --------------------------------------------------------------------------- 3. WAF & sibling traffic never suppress
-def test_waf_fact_and_sibling_traffic_never_suppress_fixation(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+# --------------------------------------------------------------------------- 3. Physical 410 Gone dead-target breaker
+def test_is_target_gone_410_triggers_on_5_consecutive_across_2_paths(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     t0 = 1_800_000_000.0
-    pid, tid, rid, _tok = _seed_web_env(store, tmp_cfg, "https://iso.example/", run_id="run_iso_a", started_at=watchdog._iso_from_ts(t0))
-    sib_tok = _add_sibling_run(store, tid, run_id="run_iso_sib", started_at=watchdog._iso_from_ts(t0))
-
-    # Active run loops on 25x identical 403
-    for i in range(25):
+    _pid, tid, rid, _tok = _seed_web_env(
+        store, tmp_cfg, "https://gone.example/", run_id="run_gone_1", started_at=watchdog._iso_from_ts(t0)
+    )
+    paths = ("/api/v1/users", "/api/v1/orders", "/api/v1/users", "/api/v1/projects", "/api/v1/orders")
+    for i, path in enumerate(paths):
         _insert_obs(
             store,
             tid=tid,
-            ts=watchdog._iso_from_ts(t0 + 60 + i * 2),
-            status=403,
-            host="iso.example",
-            method="POST",
-            path_shape="/api/admin/export",
-            body_hash="h403_wall",
+            ts=watchdog._iso_from_ts(t0 + 10 + i * 5),
+            status=410,
+            host="gone.example",
+            method="GET",
+            path_shape=path,
+            body_hash="h410",
             run_id=rid,
         )
 
-    # Insert WAF freeze fact via _record_waf_freeze inside the loop window
-    gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
-    gw._record_waf_freeze(dict(store.get_program(pid)), tid, "iso.example", 429, run_id=rid)
-
-    # Sibling run files a candidate, logs a non-WAF fact, and discovers 5 new 2xx endpoints + a 200 on the same path
-    sib_res = gw.handle_rpc(
-        {"token": sib_tok, "op": "candidate", "action": "add", "title": "Sibling Finding", "at": ["GET /api/sib"], "story": "sib"}
-    )
-    assert sib_res["ok"] is True
-    store.conn.execute("UPDATE candidates SET created_at=? WHERE cand_id=?", (watchdog._iso_from_ts(t0 + 90), sib_res["cand_id"]))
-    store.insert_fact(
-        Fact(
-            fact_id=new_ulid("fact_"),
-            program_id=pid,
-            target_id=tid,
-            fact_kind="architecture",
-            summary="sibling discovered internal route",
-            created_at=watchdog._iso_from_ts(t0 + 95),
-            run_id="run_iso_sib",
-        )
-    )
-    for j in range(5):
-        _insert_obs(
-            store,
-            tid=tid,
-            ts=watchdog._iso_from_ts(t0 + 80 + j * 2),
-            status=200,
-            host="iso.example",
-            method="GET",
-            path_shape=f"/api/sib/ep_{j}",
-            body_hash=f"sib_body_{j}",
-            run_id="run_iso_sib",
-        )
-    _insert_obs(
-        store,
-        tid=tid,
-        ts=watchdog._iso_from_ts(t0 + 90),
-        status=200,
-        host="iso.example",
-        method="POST",
-        path_shape="/api/admin/export",
-        body_hash="sib_ok",
-        run_id="run_iso_sib",
-    )
-    store.conn.commit()
-
-    # Active run MUST STILL trigger static_gate_fixation despite WAF fact & sibling progress!
-    state: dict[str, Any] = {}
-    dec = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=t0 + 130, state=state)
-    assert dec is not None and dec[0] == "static_gate_fixation"
+    res = watchdog.is_target_gone_410(store, tid, now=t0 + 60)
+    assert res is not None
+    assert res["consecutive_410"] == 5
+    assert res["distinct_paths"] == ["/api/v1/orders", "/api/v1/projects", "/api/v1/users"]
+    assert res["host"] == "gone.example"
 
 
-# --------------------------------------------------------------------------- 4. Response-class detectors + dedup + no LIMIT 3
-@pytest.mark.parametrize(
-    ("status", "expected_trigger"),
-    [
-        (302, "redirect_loop_fixation"),
-        (400, "static_gate_fixation"),
-        (415, "static_gate_fixation"),
-        (500, "server_error_fixation"),
-    ],
-)
-def test_response_class_detectors_302_400_415_500_and_cross_method_grouping(
-    store: HuntStore, tmp_cfg: HackbotConfig, status: int, expected_trigger: str
+def test_is_target_gone_410_suppressed_on_single_path_fewer_than_5_non_410_and_window_expiry(
+    store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
     t0 = 1_800_010_000.0
-    _pid, tid, rid, _tok = _seed_web_env(
-        store, tmp_cfg, f"https://rc-{status}.example/", run_id=f"run_rc_{status}", started_at=watchdog._iso_from_ts(t0)
+
+    # 1. Single deprecated endpoint returning 410 (even >=5 consecutive) -> suppressed
+    _p1, tid1, rid1, _ = _seed_web_env(
+        store, tmp_cfg, "https://single410.example/", run_id="run_single410", started_at=watchdog._iso_from_ts(t0)
     )
-    # Split 22 identical errors across GET and POST (11 each) — must group across HTTP methods!
-    for i in range(22):
+    for i in range(6):
         _insert_obs(
             store,
-            tid=tid,
-            ts=watchdog._iso_from_ts(t0 + 30 + i * 2),
-            status=status,
-            host=f"rc-{status}.example",
-            method="GET" if i % 2 == 0 else "POST",
-            path_shape="/api/v1/resource",
-            body_hash=f"h_{status}",
-            run_id=rid,
-        )
-    state: dict[str, Any] = {}
-    dec = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=t0 + 100, state=state)
-    assert dec is not None and dec[0] == expected_trigger
-
-    # Past cooldown (11m later) within GATE_DEDUP_SECONDS: must NOT re-fire on same (host, path_shape, response_class)
-    for i in range(25):
-        _insert_obs(
-            store,
-            tid=tid,
-            ts=watchdog._iso_from_ts(t0 + 700 + i * 2),
-            status=status,
-            host=f"rc-{status}.example",
-            method="PUT",
-            path_shape="/api/v1/resource",
-            body_hash=f"h_{status}_alt",
-            run_id=rid,
-        )
-    dec2 = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=t0 + 760, state=state)
-    assert dec2 is None
-
-
-def test_graphql_200_error_loop_and_spa_soft_404_spray(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    t0 = 1_800_020_000.0
-    # A. GraphQL 200 error loop detected via flow_file_ref JSON payload
-    _pid, tid_gql, rid_gql, _tok = _seed_web_env(
-        store, tmp_cfg, "https://gql.example/", run_id="run_gql_1", started_at=watchdog._iso_from_ts(t0)
-    )
-    gql_flow_path = tmp_cfg.flows_dir / "flow_gql_sample.json.gz"
-    gql_flow_path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(gql_flow_path, "wt", encoding="utf-8") as fh:
-        fh.write(json.dumps({"response_body": json.dumps({"data": None, "errors": [{"message": "Unauthorized"}]})}))
-    for i in range(22):
-        _insert_obs(
-            store,
-            tid=tid_gql,
-            ts=watchdog._iso_from_ts(t0 + 20 + i * 2),
-            status=200,
-            host="gql.example",
-            method="POST",
-            path_shape="/graphql",
-            body_hash="gql_unauth_hash",
-            content_type="application/json",
-            flow_file_ref=str(gql_flow_path),
-            run_id=rid_gql,
-        )
-    dec_gql = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid_gql), now=t0 + 90, state={})
-    assert dec_gql is not None and dec_gql[0] == "graphql_error_fixation"
-
-    # B. SPA soft-404 catch-all spray (45x HTTP 200 text/html with identical body_hash across distinct paths)
-    _pid2, tid_spa, rid_spa, _tok2 = _seed_web_env(
-        store, tmp_cfg, "https://spa404.example/", run_id="run_spa_1", started_at=watchdog._iso_from_ts(t0)
-    )
-    for i in range(45):
-        _insert_obs(
-            store,
-            tid=tid_spa,
-            ts=watchdog._iso_from_ts(t0 + 20 + i * 2),
-            status=200,
-            host="spa404.example",
+            tid=tid1,
+            ts=watchdog._iso_from_ts(t0 + 10 + i * 5),
+            status=410,
+            host="single410.example",
             method="GET",
-            path_shape=f"/admin/route_{i}" if i < 10 else canonical_path_shape(f"/guess-{i}"),
-            body_hash="spa_index_shell_hash",
-            content_type="text/html; charset=utf-8",
-            run_id=rid_spa,
+            path_shape="/api/v1/deprecated",
+            body_hash="h410",
+            run_id=rid1,
         )
-    dec_spa = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid_spa), now=t0 + 150, state={})
-    assert dec_spa is not None and dec_spa[0] == "spa_soft_404_spray"
+    assert watchdog.is_target_gone_410(store, tid1, now=t0 + 60) is None
 
-
-def test_no_limit_3_shadowing_finds_fourth_fixated_endpoint(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    t0 = 1_800_030_000.0
-    _pid, tid, rid, _tok = _seed_web_env(
-        store, tmp_cfg, "https://shadow.example/", run_id="run_shadow_1", started_at=watchdog._iso_from_ts(t0)
+    # 2. Fewer than 5 consecutive 410s across multiple paths -> suppressed
+    _p2, tid2, rid2, _ = _seed_web_env(
+        store, tmp_cfg, "https://few410.example/", run_id="run_few410", started_at=watchdog._iso_from_ts(t0)
     )
-    # 3 higher-count endpoints that are ALREADY steered (deduped), plus a 4th fixated endpoint
-    state: dict[str, Any] = {"steered_gates": {}}
-    for idx, cnt in enumerate((40, 35, 30, 22)):
-        path = f"/api/ep_{idx}"
-        if idx < 3:
-            state["steered_gates"][f"shadow.example|{path}|4xx_gate"] = t0 + 10
-        for i in range(cnt):
+    for i, path in enumerate(("/a", "/b", "/c", "/d")):
+        _insert_obs(
+            store,
+            tid=tid2,
+            ts=watchdog._iso_from_ts(t0 + 10 + i * 5),
+            status=410,
+            host="few410.example",
+            method="GET",
+            path_shape=path,
+            body_hash="h410",
+            run_id=rid2,
+        )
+    assert watchdog.is_target_gone_410(store, tid2, now=t0 + 60) is None
+
+    # 3. Non-410 interruption among the 5 most recent requests -> suppressed
+    _p3, tid3, rid3, _ = _seed_web_env(
+        store, tmp_cfg, "https://mixed410.example/", run_id="run_mixed410", started_at=watchdog._iso_from_ts(t0)
+    )
+    for i, (st, path) in enumerate([(410, "/a"), (410, "/b"), (200, "/health"), (410, "/c"), (410, "/d")]):
+        _insert_obs(
+            store,
+            tid=tid3,
+            ts=watchdog._iso_from_ts(t0 + 10 + i * 5),
+            status=st,
+            host="mixed410.example",
+            method="GET",
+            path_shape=path,
+            body_hash=f"h_{st}",
+            run_id=rid3,
+        )
+    assert watchdog.is_target_gone_410(store, tid3, now=t0 + 60) is None
+
+    # 4. Window expiry: 5 consecutive 410s older than 180s -> suppressed
+    _p4, tid4, rid4, _ = _seed_web_env(
+        store, tmp_cfg, "https://stale410.example/", run_id="run_stale410", started_at=watchdog._iso_from_ts(t0)
+    )
+    for i, path in enumerate(("/a", "/b", "/c", "/d", "/e")):
+        _insert_obs(
+            store,
+            tid=tid4,
+            ts=watchdog._iso_from_ts(t0 + i * 5),
+            status=410,
+            host="stale410.example",
+            method="GET",
+            path_shape=path,
+            body_hash="h410",
+            run_id=rid4,
+        )
+    assert watchdog.is_target_gone_410(store, tid4, now=t0 + 100) is not None
+    assert watchdog.is_target_gone_410(store, tid4, now=t0 + 250) is None
+
+
+def test_gone_410_paused_latch_persists_across_restart_and_resets_on_resume(tmp_path: Path) -> None:
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        t0 = 1_800_020_000.0
+        _pid, tid, rid, _tok = _seed_web_env(
+            store, cfg, "https://latch410.example/", run_id="run_latch410", started_at=watchdog._iso_from_ts(t0)
+        )
+
+        class _FakeIpc:
+            def __init__(self) -> None:
+                self.commands: list[tuple[str, dict[str, Any]]] = []
+
+            async def command(self, chat_id: str, cmd: dict[str, Any]) -> dict[str, Any]:
+                self.commands.append((chat_id, cmd))
+                return {"ok": True}
+
+            async def list_chats(self) -> list[dict[str, Any]]:
+                return []
+
+        from hackbot.surfaces.registry import driver_for
+
+        for i, path in enumerate(("/api/a", "/api/b", "/api/a", "/api/c", "/api/b")):
             _insert_obs(
                 store,
                 tid=tid,
-                ts=watchdog._iso_from_ts(t0 + 20 + i),
-                status=403,
-                host="shadow.example",
-                method="POST",
+                ts=watchdog._iso_from_ts(t0 + 10 + i * 2),
+                status=410,
+                host="latch410.example",
+                method="GET",
                 path_shape=path,
-                body_hash=f"h_{idx}",
+                body_hash="h410_1",
                 run_id=rid,
             )
-    dec = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=t0 + 120, state=state)
-    assert dec is not None and dec[0] == "static_gate_fixation"
-    assert "/api/ep_3" in dec[1]
+
+        ipc1 = _FakeIpc()
+        orch1 = Orchestrator(store, ipc1, config=cfg, target_ids=[tid], notifier=lambda *a: None)
+        asyncio.run(driver_for("web").maybe_steer_run(orch1, store.get_run(rid), now=t0 + 30))
+        assert store.get_target(tid)["status"] == "paused"
+        assert len(ipc1.commands) == 1
+        assert "410 Gone" in ipc1.commands[0][1]["prompt"]
+
+        # Simulate orchestrator restart: gone_410_paused hydrates from runs.watchdog_state_json and prevents duplicate pause/steer
+        ipc2 = _FakeIpc()
+        orch2 = Orchestrator(store, ipc2, config=cfg, target_ids=[tid], notifier=lambda *a: None)
+        assert orch2._web_watchdog_state.get(rid, {}).get("gone_410_paused") is True
+        asyncio.run(driver_for("web").maybe_steer_run(orch2, store.get_run(rid), now=t0 + 35))
+        assert ipc2.commands == []
+
+        # Operator resume clears gone_410_paused in memory and SQLite so a later 410 wave can pause again
+        resumed = driver_for("web").resume_target(orch2, tid)
+        assert resumed is True
+        assert store.get_target(tid)["status"] == "scouting"
+        assert orch2._web_watchdog_state.get(rid, {}).get("gone_410_paused") is None
+        persisted = json.loads(str(store.get_run(rid)["watchdog_state_json"] or "{}"))
+        assert "gone_410_paused" not in persisted
+
+        # Target later returns 5 consecutive 410s across 2 paths -> pauses again
+        for i, path in enumerate(("/api/x", "/api/y", "/api/x", "/api/y", "/api/z")):
+            _insert_obs(
+                store,
+                tid=tid,
+                ts=watchdog._iso_from_ts(t0 + 500 + i * 2),
+                status=410,
+                host="latch410.example",
+                method="GET",
+                path_shape=path,
+                body_hash="h410_2",
+                run_id=rid,
+            )
+        asyncio.run(driver_for("web").maybe_steer_run(orch2, store.get_run(rid), now=t0 + 520))
+        assert store.get_target(tid)["status"] == "paused"
+        assert len(ipc2.commands) == 1
+        assert orch2._web_watchdog_state.get(rid, {}).get("gone_410_paused") is True
+    finally:
+        store.close()
 
 
 # --------------------------------------------------------------------------- 5. canonical_path_shape extensions
@@ -543,175 +529,6 @@ def test_canonical_path_shape_collapses_ulids_tokens_and_dynamic_slugs() -> None
     assert canonical_path_shape("/static/chunk-main.js") == "/static/chunk-main.js"
 
 
-# --------------------------------------------------------------------------- 6. Independent low_budget_checkpoint lane
-def test_low_budget_checkpoint_fires_despite_steer_cap_and_active_cooldown(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    tmp_cfg.max_hunt_minutes = 60
-    t0 = 1_800_040_000.0
-    now = t0 + 50 * 60.0  # 10m remaining (<= 15m)
-    _pid, tid, rid, _tok = _seed_web_env(
-        store, tmp_cfg, "https://lb-lane.example/", run_id="run_lb_lane", started_at=watchdog._iso_from_ts(t0)
-    )
-    for i in range(25):
-        _insert_obs(
-            store,
-            tid=tid,
-            ts=watchdog._iso_from_ts(now - 200 + i * 5),
-            status=200,
-            host="lb-lane.example",
-            method="GET",
-            path_shape=f"/api/ep/{i}",
-            body_hash=f"u_{i}",
-            run_id=rid,
-        )
-    # Steer cap ALREADY exhausted AND cooldown active (just steered 30s ago)!
-    state: dict[str, Any] = {
-        "steer_count": watchdog.MAX_WATCHDOG_STEERS_PER_RUN,
-        "last_steer_ts": now - 30.0,
-    }
-    dec = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=now, state=state)
-    assert dec is not None and dec[0] == "low_budget_checkpoint"
-    assert state.get("low_budget_steered") is True
-    # Fires only once per run
-    assert watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=now + 60.0, state=state) is None
-
-
-# --------------------------------------------------------------------------- 7. Steer prompt emits valid --flow accepted by _op_fact
-def test_steer_prompt_ruled_out_command_succeeds_against_op_fact(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    t0 = 1_800_050_000.0
-    _pid, tid, rid, tok = _seed_web_env(
-        store, tmp_cfg, "https://flowcmd.example/", run_id="run_flowcmd", started_at=watchdog._iso_from_ts(t0)
-    )
-    for i in range(22):
-        _insert_obs(
-            store,
-            tid=tid,
-            ts=watchdog._iso_from_ts(t0 + 20 + i * 2),
-            status=401,
-            host="flowcmd.example",
-            method="POST",
-            path_shape="/api/secret",
-            body_hash="h401_s",
-            run_id=rid,
-        )
-    dec = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=t0 + 90, state={})
-    assert dec is not None
-    m = re.search(r"hb fact add ruled_out --flow (flow_[A-Za-z0-9]+)", dec[1])
-    assert m is not None, f"Missing valid --flow <flow_id> command in steer prompt: {dec[1]}"
-    flow_id = m.group(1)
-
-    gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
-    res = gw.handle_rpc(
-        {
-            "token": tok,
-            "op": "fact",
-            "action": "add",
-            "fact_kind": "ruled_out",
-            "proof_flow_id": flow_id,
-            "summary": "static 401 gate verified",
-        }
-    )
-    assert res["ok"] is True
-
-
-# --------------------------------------------------------------------------- 8. Restart persistence & bounded escalation
-def test_orchestrator_restart_preserves_state_and_escalates_unrecovered_fixation(tmp_path: Path) -> None:
-    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
-    cfg.ensure_dirs()
-    store = HuntStore(cfg.db_path, config=cfg)
-    t0 = 1_800_060_000.0
-    _pid, tid, rid, _tok = _seed_web_env(
-        store, cfg, "https://esc.example/", run_id="run_esc_1", role="web_broad", started_at=watchdog._iso_from_ts(t0)
-    )
-
-    class _FakeIpc:
-        def __init__(self) -> None:
-            self.commands: list[tuple[str, dict[str, Any]]] = []
-
-        async def command(self, chat_id: str, cmd: dict[str, Any]) -> dict[str, Any]:
-            self.commands.append((chat_id, cmd))
-            return {"ok": True}
-
-        async def list_chats(self) -> list[dict[str, Any]]:
-            return []
-
-    ipc1 = _FakeIpc()
-    orch1 = Orchestrator(store, ipc1, config=cfg, target_ids=[tid], notifier=lambda *a: None)
-
-    for i in range(22):
-        _insert_obs(
-            store,
-            tid=tid,
-            ts=watchdog._iso_from_ts(t0 + 20 + i * 2),
-            status=403,
-            host="esc.example",
-            method="POST",
-            path_shape="/api/locked",
-            body_hash="h403_locked",
-            run_id=rid,
-        )
-
-    from hackbot.surfaces.registry import driver_for
-
-    asyncio.run(driver_for("web").maybe_steer_run(orch1, store.get_run(rid), now=t0 + 90))
-    assert len(ipc1.commands) == 1
-
-    # Simulate orchestrator restart: new Orchestrator instance hydrates state from SQLite `runs.watchdog_state_json`
-    ipc2 = _FakeIpc()
-    orch2 = Orchestrator(store, ipc2, config=cfg, target_ids=[tid], notifier=lambda *a: None)
-    hydrated = orch2._web_watchdog_state.get(rid)
-    assert hydrated is not None
-    assert hydrated["steer_count"] == 1
-    assert hydrated["consecutive_unrecovered_steers"] == 1
-    assert "esc.example|/api/locked|4xx_gate" in hydrated["steered_gates"]
-
-    # Fast-forward to exhausted fixation steers (6/6) with zero progress and past final cooldown -> escalates to replace()
-    hydrated["steer_count"] = watchdog.MAX_WATCHDOG_STEERS_PER_RUN
-    hydrated["consecutive_unrecovered_steers"] = watchdog.MAX_WATCHDOG_STEERS_PER_RUN
-    hydrated["last_steer_ts"] = t0 + 90
-    store.set_run_watchdog_state(rid, hydrated)
-
-    replaced_calls: list[tuple[str, str]] = []
-
-    async def _fake_replace(run_row: Any, why: str) -> None:
-        replaced_calls.append((str(run_row["run_id"]), why))
-
-    orch2.replace = _fake_replace  # type: ignore[method-assign]
-    asyncio.run(driver_for("web").maybe_steer_run(orch2, store.get_run(rid), now=t0 + 90 + watchdog.STEER_COOLDOWN_SECONDS + 10))
-    assert len(replaced_calls) == 1
-    assert replaced_calls[0][0] == rid
-    assert "unrecovered fixation steers" in replaced_calls[0][1]
-
-    handoff_file = Path(str(store.get_target(tid)["shared_folder"])) / "watchdog-handoff.md"
-    assert handoff_file.is_file()
-    handoff_text = handoff_file.read_text(encoding="utf-8")
-    assert "Watchdog Escalation Handoff" in handoff_text
-    assert "/api/locked" in handoff_text
-
-
-# --------------------------------------------------------------------------- 9. Healthy varied run stays inert
-def test_healthy_varied_web_run_triggers_zero_steers(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    t0 = 1_800_070_000.0
-    _pid, tid, rid, _tok = _seed_web_env(
-        store, tmp_cfg, "https://healthy.example/", run_id="run_healthy_1", started_at=watchdog._iso_from_ts(t0)
-    )
-    for i in range(40):
-        _insert_obs(
-            store,
-            tid=tid,
-            ts=watchdog._iso_from_ts(t0 + 10 + i * 5),
-            status=200 if i % 3 != 0 else 403,
-            host="healthy.example",
-            method="GET",
-            path_shape=f"/api/v1/ep_{i % 15}",
-            body_hash=f"body_{i}",
-            run_id=rid,
-        )
-    state: dict[str, Any] = {}
-    dec = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=t0 + 300, state=state)
-    assert dec is None
-    assert watchdog.should_escalate_unrecovered_fixation(store, store.get_run(rid), now=t0 + 1000, state=state) is None
-
-
 def test_proxy_ignores_unknown_or_cross_target_run_id_header(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     from hackbot.surfaces.web.proxy import WebScopeProxy
 
@@ -721,68 +538,3 @@ def test_proxy_ignores_unknown_or_cross_target_run_id_header(store: HuntStore, t
     assert proxy._resolve_request_run_id([("X-HB-Run-Id", rid)]) == rid
     # Forged / nonexistent run_id returns None instead of crashing FK insert_observation
     assert proxy._resolve_request_run_id([("X-HB-Run-Id", "run_forged_999")]) is None
-
-
-def test_watchdog_escalation_respects_frontier_locked_roles(tmp_path: Path) -> None:
-    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
-    cfg.ensure_dirs()
-    store = HuntStore(cfg.db_path, config=cfg)
-    try:
-        t0 = 1_800_080_000.0
-        _pid, tid, rid, _tok = _seed_web_env(
-            store, cfg, "https://frontier.example/", run_id="run_frontier_1", started_at=watchdog._iso_from_ts(t0)
-        )
-        # Assign a frontier model to web_deep and verify real Orchestrator.replace() restarts on the SAME model (never downgrades)
-        frontier_model = "anthropic:claude-opus-4-8"
-        store.conn.execute(
-            "UPDATE runs SET model_id=?, chat_id='chat_f1', status='running' WHERE run_id=?",
-            (frontier_model, rid),
-        )
-        store.conn.commit()
-        for i in range(6):
-            _insert_obs(
-                store,
-                tid=tid,
-                ts=watchdog._iso_from_ts(t0 + 10 + i * 5),
-                status=403,
-                host="frontier.example",
-                method="GET",
-                path_shape="/api/secret",
-                body_hash="fh",
-                run_id=rid,
-            )
-        state = {
-            "steer_count": watchdog.MAX_WATCHDOG_STEERS_PER_RUN,
-            "consecutive_unrecovered_steers": watchdog.MAX_WATCHDOG_STEERS_PER_RUN,
-            "last_steer_ts": t0 + 90,
-            "last_steer_obs_count": 6,
-            "last_steer_fact_count": 0,
-            "steered_gates": {"frontier.example|/api/secret|4xx_gate": {"ts": t0 + 90, "obs_count": 6}},
-        }
-        store.set_run_watchdog_state(rid, state)
-
-        class _StubIpc:
-            async def command(self, chat_id: str, cmd: dict[str, Any]) -> dict[str, Any]:
-                return {"ok": True}
-
-            async def list_chats(self) -> list[dict[str, Any]]:
-                return []
-
-            async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-                return {"ok": True}
-
-            async def create_chat(self, *a: Any, **kw: Any) -> dict[str, Any]:
-                return {"chatId": "chat_f2"}
-
-        from hackbot.surfaces.registry import driver_for
-
-        orch = Orchestrator(store, _StubIpc(), config=cfg, target_ids=[tid], notifier=lambda *a: None)
-        asyncio.run(driver_for("web").maybe_steer_run(orch, store.get_run(rid), now=t0 + 90 + watchdog.STEER_COOLDOWN_SECONDS + 10))
-        runs = store.list_runs(target_id=tid, role="web_deep")
-        rotated = [r for r in runs if r["status"] == "rotated"]
-        replacements = [r for r in runs if r["run_id"] != rid]
-        assert len(rotated) == 1
-        assert len(replacements) == 1
-        assert replacements[0]["model_id"] == frontier_model
-    finally:
-        store.close()

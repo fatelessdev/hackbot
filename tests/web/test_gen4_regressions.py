@@ -23,7 +23,6 @@ from hackbot.gateway.server import GatewayHandler
 from hackbot.surfaces.web import ops as web_ops
 from hackbot.surfaces.web import stage0
 from hackbot.surfaces.web.proxy import WebScopeProxy
-from hackbot.surfaces.web.watchdog import _underexplored_2xx_endpoints
 
 
 def _seed_target_and_run(store: HuntStore, cfg: HackbotConfig, url: str, run_id: str = "run_reg") -> tuple[str, str]:
@@ -220,32 +219,6 @@ def test_autorize_skips_public_html_and_counts_self_scoped_clean(store: HuntStor
     assert az["clean_count"] == 1   # /api/v1/me self-scoped
     assert az["suspicious_count"] == 1
     assert az["suspicious"][0]["path_shape"] == "/api/v1/invoices/:num"
-
-
-def test_watchdog_excludes_options_and_head_from_underexplored_2xx(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    tid, _tok = _seed_target_and_run(store, tmp_cfg, "https://wd-opt.example/", run_id="run_wd_opt")
-    now = utc_now_iso()
-    for i, (m, p) in enumerate([("OPTIONS", "/api/v1/me"), ("HEAD", "/api/v1/status"), ("GET", "/api/v1/orders")]):
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_wd_{i}",
-                target_id=tid,
-                actor_profile="user_a",
-                host="wd-opt.example",
-                method=m,
-                path_shape=p,
-                status=200,
-                content_type="application/json",
-                body_len=20,
-                body_hash=f"h{i}",
-                scope_status="in_scope",
-                flow_file_ref="",
-                ts=now,
-            )
-        )
-    eps = _underexplored_2xx_endpoints(store, tid, until_iso=now)
-    assert any("GET /api/v1/orders" in e for e in eps)
-    assert not any(e.startswith(("OPTIONS ", "HEAD ")) for e in eps)
 
 
 def test_hb_req_fails_loud_on_proxy_block_and_reads_stdin_payload_verbatim(
@@ -548,70 +521,6 @@ def test_oob_help_lists_new_list_and_poll() -> None:
     assert "Allocate a new Interactsh OOB canary" in help_text
     assert "List allocated OOB probes" in help_text
     assert "Poll for DNS/HTTP OOB callback hits" in help_text
-
-
-def test_watchdog_dedups_static_and_agnostic_gate_steers_on_same_endpoint(
-    store: HuntStore, tmp_cfg: HackbotConfig
-) -> None:
-    from hackbot.surfaces.web.watchdog import evaluate_web_hunter_steer
-
-    tid, _tok = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_wd_dedup")
-    run = store.get_run("run_wd_dedup")
-    assert run is not None
-    # Seed 55 identical 401 observations on the same gate within 10m
-    base_ts = 1_800_000_000.0
-    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", ("2027-01-15T07:50:00Z", "run_wd_dedup"))
-    store.conn.commit()
-    for i in range(55):
-        ts = f"2027-01-15T07:55:{i:02d}Z"
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_wd_{i:03d}",
-                ts=ts,
-                target_id=tid,
-                actor_profile="user_a",
-                host="app.example.com",
-                method="POST",
-                path_shape="/api/hooks/bookings/{id}",
-                status=401,
-                content_type="application/json",
-                body_hash="deadbeef00000001",
-                body_len=24,
-                entities_json="{}",
-                flow_file_ref=str(tmp_cfg.flows_dir / f"flow_wd_{i:03d}.json.gz"),
-                scope_status="in_scope",
-            )
-        )
-    run = store.get_run("run_wd_dedup")
-    state: dict[str, Any] = {}
-    t1 = datetime(2027, 1, 15, 7, 57, 0, tzinfo=timezone.utc).timestamp()
-    res1 = evaluate_web_hunter_steer(store, tmp_cfg, run, now=t1, state=state)
-    assert res1 is not None and res1[0] == "static_gate_fixation"
-
-    # 11 minutes later (past cooldown, within GATE_DEDUP_SECONDS), same gate MUST NOT re-fire via gate_status_fixation!
-    for i in range(55, 85):
-        ts = f"2027-01-15T08:06:{(i - 55):02d}Z"
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_wd_{i:03d}",
-                ts=ts,
-                target_id=tid,
-                actor_profile="user_a",
-                host="app.example.com",
-                method="POST",
-                path_shape="/api/hooks/bookings/{id}",
-                status=401,
-                content_type="application/json",
-                body_hash=f"vary_{i:03d}",
-                body_len=24,
-                entities_json="{}",
-                flow_file_ref=str(tmp_cfg.flows_dir / f"flow_wd_{i:03d}.json.gz"),
-                scope_status="in_scope",
-            )
-        )
-    t2 = datetime(2027, 1, 15, 8, 8, 0, tzinfo=timezone.utc).timestamp()
-    res2 = evaluate_web_hunter_steer(store, tmp_cfg, run, now=t2, state=state)
-    assert res2 is None or res2[0] != "gate_status_fixation"
 
 
 def test_stage0_persists_well_known_docs_html_to_site_repo_pages(
@@ -1878,32 +1787,6 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
     obs_ping = store.get_observation(r_clean["flow_id"])
     assert '"signals"' not in str(obs_ping["entities_json"])
 
-    # 8. Watchdog blind_403_spray catches host-level 403 path guessing
-    tid_w, _ = _seed_target_and_run(store, tmp_cfg, "https://store-t52.example/", run_id="run_t52_wd")
-    now_ts = 1_800_000_000.0
-    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id='run_t52_wd'", (watchdog._iso_from_ts(now_ts - 600),))
-    for idx in range(42):
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_01T52WD{idx:018d}",
-                ts=watchdog._iso_from_ts(now_ts - 120 + idx),
-                target_id=tid_w,
-                actor_profile="user_a",
-                host="store-t52.example",
-                method="GET",
-                path_shape=f"/guess-{idx}/index.json",
-                status=403,
-                content_type="application/json",
-                body_hash="h403",
-                body_len=32,
-                flow_file_ref="",
-                entities_json="{}",
-                scope_status="in_scope",
-            )
-        )
-    wd_res = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run("run_t52_wd"), now=now_ts, state={})
-    assert wd_res is not None and wd_res[0] == "blind_403_spray"
-
 
 def test_turn53_coverage_full_distinct_no_auth_ephemeral_redact_placeholder_crawl_order_and_prose_flow_lint(
     store: HuntStore, tmp_cfg: HackbotConfig
@@ -2462,85 +2345,6 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
     assert res_grep_sum["bodies_scanned"] == 1500
     assert res_grep_sum["scanned_truncated"] is True
 
-    # 6. watchdog: 1b gate_status_fixation fires without NameError, OPTIONS/HEAD 2xx ignored, hb-nonexistent/hb-not-here ignored in 404 spray
-    tid_wd, _ = _seed_target_and_run(store, tmp_cfg, "https://wd.test/", run_id="run_t56_wd")
-    now = time.time()
-    run_start_ts = now - 600.0
-    # 1b: 55 mixed 403/422 with distinct body_hashes -> 1a (min 20 identical) does NOT match, 1b (min 50) MUST fire cleanly without NameError!
-    with store.conn:
-        for i in range(55):
-            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120 + i))
-            store.conn.execute(
-                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
-                "VALUES(?, ?, ?, 'user_a', 'wd.test', 'POST', '/api/gate', ?, 'application/json', ?, 50, '', '{}', 'in_scope')",
-                (f"flow_01T56WD1B{i:015d}", ts_iso, tid_wd, 403 if i % 2 == 0 else 422, f"uniq_hash_{i}"),
-            )
-        # Add 3 OPTIONS/HEAD 200 preflights inside the window — must NOT count as new 2xx surface!
-        for j, (meth, path) in enumerate((("OPTIONS", "/api/a"), ("OPTIONS", "/api/b"), ("HEAD", "/api/c"))):
-            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30 + j))
-            store.conn.execute(
-                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
-                "VALUES(?, ?, ?, 'user_a', 'wd.test', ?, ?, 200, '', 'opt', 0, '', '{}', 'in_scope')",
-                (f"flow_01T56WDOPT{j:014d}", ts_iso, tid_wd, meth, path),
-            )
-    assert (
-        web_wd._new_2xx_endpoints_between(
-            store,
-            tid_wd,
-            since_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 200)),
-            until_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-        )
-        == 0
-    )
-    wd_state: dict[str, Any] = {}
-    run_start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(run_start_ts))
-    decision = web_wd.evaluate_web_hunter_steer(
-        store,
-        tmp_cfg,
-        {"run_id": "run_t56_wd", "target_id": tid_wd, "role": "web_deep", "started_at": run_start_iso},
-        now=now,
-        state=wd_state,
-    )
-    assert decision is not None and decision[0] == "gate_status_fixation"
-
-    # 404 spray: 70 harness sentinels (hb-nonexistent / hb-not-here) excluded, while 70 real 404s DO fire
-    tid_s404, _ = _seed_target_and_run(store, tmp_cfg, "https://s404.test/", run_id="run_t56_s404")
-    with store.conn:
-        for i in range(70):
-            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 100 + i))
-            path = f"/api/hb-nonexistent-9c3f1a/{i}" if i % 2 == 0 else f"/api/hb-not-here-71d20e/{i}"
-            store.conn.execute(
-                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
-                "VALUES(?, ?, ?, 'user_a', 's404.test', 'GET', ?, 404, 'text/plain', 'nf', 10, '', '{}', 'in_scope')",
-                (f"flow_01T56S404{i:015d}", ts_iso, tid_s404, path),
-            )
-    assert (
-        web_wd.evaluate_web_hunter_steer(
-            store,
-            tmp_cfg,
-            {"run_id": "run_t56_s404", "target_id": tid_s404, "role": "web_deep", "started_at": run_start_iso},
-            now=now,
-            state={},
-        )
-        is None
-    )
-    with store.conn:
-        for i in range(70):
-            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 90 + i))
-            store.conn.execute(
-                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
-                "VALUES(?, ?, ?, 'user_a', 's404.test', 'GET', ?, 404, 'text/plain', 'nf', 10, '', '{}', 'in_scope')",
-                (f"flow_01T56R404{i:015d}", ts_iso, tid_s404, f"/api/guess-{i}"),
-            )
-    real_404_decision = web_wd.evaluate_web_hunter_steer(
-        store,
-        tmp_cfg,
-        {"run_id": "run_t56_s404", "target_id": tid_s404, "role": "web_deep", "started_at": run_start_iso},
-        now=now,
-        state={},
-    )
-    assert real_404_decision is not None and real_404_decision[0] == "blind_404_spray"
-
     # 7. Spec <-> Code parity checks for updated prompt & skill text
     assert "unredacted" not in " ".join(HB_EXAMPLES["final_gate"]).lower()
     verify_md = (Path(__file__).resolve().parents[2] / "skills/bb-web-verify/SKILL.md").read_text(encoding="utf-8")
@@ -2828,8 +2632,6 @@ def test_turn60_proxy_unauth_strip_note_ruled_out_flow_gate_watchdog_bodyhash_de
     """Turn 60 regressions from Tarnbuckle Opus 4.8 audit (4f6b32b):
     1) WebScopeProxy stamps `X-HB-Note: stripped_manual_auth_for_unauth_actor` whenever `X-HB-Actor: unauth` strips a manual Cookie/Authorization header (omitted when clean unauth).
     2) `hb fact add ruled_out` on web targets refuses missing `proof_flow_id` (requires `--flow <flow_id>`), while valid `--flow` succeeds and non-`ruled_out` facts still allow omitted `--flow`.
-    3) watchdog `_new_2xx_endpoints_between` collapses identical `(host, method, body_hash)` across repeated paths so static/upload 2xx floods never suppress `stalled_progress_checkpoint`.
-    4) watchdog `low_budget_checkpoint` fires once when <=15m remain with 0 candidates so agents get an ambient budget warning.
     """
     import asyncio
     import http.server
@@ -2838,7 +2640,6 @@ def test_turn60_proxy_unauth_strip_note_ruled_out_flow_gate_watchdog_bodyhash_de
 
     import httpx
 
-    from hackbot.surfaces.web import watchdog as web_wd
     from hackbot.surfaces.web.proxy import WebScopeProxy
 
     # Host-only scope (any port): the echo server's ephemeral port is bound later in this test.
@@ -2910,81 +2711,3 @@ def test_turn60_proxy_unauth_strip_note_ruled_out_flow_gate_watchdog_bodyhash_de
     assert ok_ro["ok"] is True
     ok_unk = gw.handle_rpc({"token": tok, "op": "fact", "action": "add", "fact_kind": "unknown", "summary": "open seam without flow"})
     assert ok_unk["ok"] is True
-
-    # 3. watchdog _new_2xx_endpoints_between collapses identical (host, method, body_hash) across distinct paths
-    tid_wd, _ = _seed_target_and_run(store, tmp_cfg, "https://wd60.test/", run_id="run_t60_wd")
-    now = time.time()
-    run_start_ts = now - 1800.0  # 30m elapsed
-    run_start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(run_start_ts))
-    with store.conn:
-        # Prior 2xx upload before the 15m checkpoint window
-        store.conn.execute(
-            "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
-            "VALUES('flow_01T60PRIOR0000000001', ?, ?, 'user_a', 'wd60.test', 'PUT', '/pages/init', 200, 'application/json', 'same_upload_hash', 20, '', '{}', 'in_scope')",
-            (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 1200)), tid_wd),
-        )
-        # 160 requests inside the 15m window including 10 PUTs on different paths with the EXACT same body_hash!
-        for i in range(160):
-            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 600 + i * 3))
-            if i < 10:
-                meth, path, st, bh = "PUT", f"/pages/slug_{i}", 200, "same_upload_hash"
-            else:
-                meth, path, st, bh = "GET", f"/api/item/{i}", 200, "same_get_hash"
-            store.conn.execute(
-                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
-                "VALUES(?, ?, ?, 'user_a', 'wd60.test', ?, ?, ?, 'application/json', ?, 20, '', '{}', 'in_scope')",
-                (f"flow_01T60WIN{i:015d}", ts_iso, tid_wd, meth, path, st, bh),
-            )
-    # 10 repeated PUTs (seen before window) -> 0 new; 150 GETs with 1 shared body_hash -> 1 new (< 2!)
-    assert (
-        web_wd._new_2xx_endpoints_between(
-            store,
-            tid_wd,
-            since_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 900)),
-            until_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-        )
-        == 1
-    )
-    dec_cp = web_wd.evaluate_web_hunter_steer(
-        store,
-        tmp_cfg,
-        {"run_id": "run_t60_wd", "target_id": tid_wd, "role": "web_deep", "started_at": run_start_iso},
-        now=now,
-        state={},
-    )
-    assert dec_cp is not None and dec_cp[0] == "stalled_progress_checkpoint"
-
-    # 4. watchdog low_budget_checkpoint fires ONCE when <=15m remain with 0 candidates
-    tmp_cfg.max_hunt_minutes = 60
-    tid_lb, _ = _seed_target_and_run(store, tmp_cfg, "https://lb60.test/", run_id="run_t60_lb")
-    lb_start_ts = now - (50 * 60.0)  # 50m elapsed -> 10m remaining!
-    lb_start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(lb_start_ts))
-    with store.conn:
-        for i in range(25):
-            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 300 + i * 10))
-            store.conn.execute(
-                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
-                "VALUES(?, ?, ?, 'user_a', 'lb60.test', 'GET', ?, 200, 'application/json', ?, 20, '', '{}', 'in_scope')",
-                (f"flow_01T60LB{i:016d}", ts_iso, tid_lb, f"/api/ep/{i}", f"uniq_{i}"),
-            )
-    lb_state: dict[str, Any] = {}
-    dec_lb = web_wd.evaluate_web_hunter_steer(
-        store,
-        tmp_cfg,
-        {"run_id": "run_t60_lb", "target_id": tid_lb, "role": "web_deep", "started_at": lb_start_iso},
-        now=now,
-        state=lb_state,
-    )
-    assert dec_lb is not None and dec_lb[0] == "low_budget_checkpoint" and "10m remaining" in dec_lb[1]
-    assert lb_state.get("low_budget_steered") is True
-    # Must NOT fire a second time even after cooldown
-    assert (
-        web_wd.evaluate_web_hunter_steer(
-            store,
-            tmp_cfg,
-            {"run_id": "run_t60_lb", "target_id": tid_lb, "role": "web_deep", "started_at": lb_start_iso},
-            now=now + 700.0,
-            state=lb_state,
-        )
-        is None
-    )

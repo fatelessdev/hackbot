@@ -17,7 +17,6 @@ from hackbot.surfaces.web.discovery import (
 )
 from hackbot.surfaces.web.schema import learn_openapi_from_observations
 from hackbot.surfaces.web.sweep import body_signature
-from hackbot.surfaces.web.watchdog import _underexplored_2xx_endpoints
 from tests.conftest import make_program, make_target
 
 
@@ -114,14 +113,6 @@ def test_query_spa_catchall_hashes_unbounded_and_bounded(store: HuntStore) -> No
     assert query_spa_catchall_hashes(store, tid) == {"spa_shell"}
     assert query_spa_catchall_hashes(store, tid, until_iso="2026-06-01T10:02:00Z") == set()
     assert query_spa_catchall_hashes(store, tid, until_iso="2026-06-01T10:05:00Z") == {"spa_shell"}
-
-    # Watchdog _underexplored_2xx_endpoints uses the bounded query
-    before_eps = _underexplored_2xx_endpoints(store, tid, until_iso="2026-06-01T10:02:00Z", limit=20)
-    assert any("/dashboard" in e for e in before_eps)
-    after_eps = _underexplored_2xx_endpoints(store, tid, until_iso="2026-06-01T10:05:00Z", limit=20)
-    assert not any("/dashboard" in e for e in after_eps)
-    assert not any("/settings" in e for e in after_eps)
-    assert any("GET / (" in e for e in after_eps)
 
 
 def test_discover_2xx_get_endpoints_autorize_and_authz_matrix_modes(store: HuntStore, tmp_path: Path) -> None:

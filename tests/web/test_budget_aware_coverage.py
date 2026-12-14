@@ -18,7 +18,6 @@ from hackbot.runtime.runner import coverage_hook_command
 from hackbot.surfaces.registry import driver_for
 from hackbot.surfaces.web import coverage as web_cov
 from hackbot.surfaces.web import ops as web_ops
-from hackbot.surfaces.web.watchdog import evaluate_web_hunter_steer
 from tests.conftest import make_program, make_target
 
 
@@ -358,32 +357,3 @@ def test_cli_coverage_hook_fails_open_when_default_gateway_socket_unlinked(
     down_events = [e for e in events if e.get("kind") == "web_coverage_gateway_down"]
     assert down_events, f"Expected web_coverage_gateway_down event, got {events}"
     assert down_events[-1]["target_id"] == tid and down_events[-1]["run_id"] == "run_sock_1"
-
-
-def test_watchdog_never_fires_low_budget_checkpoint_on_unlimited_hunt(
-    store: HuntStore, tmp_cfg: HackbotConfig
-) -> None:
-    tmp_cfg.max_hunt_minutes = 0
-    _pid, tid = _setup_web_target(store, tmp_cfg, prog_id="prg_unlim", tid="tgt_unlim", handle="unlim")
-
-    now_dt = datetime.now(timezone.utc)
-    # 235 minutes elapsed (which previously tripped the hardcoded `or 240` fallback at 5m remaining!)
-    started_iso = (now_dt - timedelta(minutes=235)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    _insert_run(store, run_id="run_unlim", tid=tid, role="web_deep", status="running", started_at=started_iso)
-    # Seed 30 varied 200 observations (enough to satisfy total_obs >= 20, without triggering fixation/spray/stalled)
-    for i in range(30):
-        _insert_obs(
-            store,
-            tid,
-            flow_id=f"fu_{i}",
-            path=f"/api/v1/resource_{i}",
-            status=200,
-            ts=(now_dt - timedelta(minutes=200 - i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            body_hash=f"h_{i}",
-        )
-
-    run = store.get_run("run_unlim")
-    state: dict[str, object] = {"last_checkpoint_ts": now_dt.timestamp() - 60.0, "last_checkpoint_obs": 30}
-    decision = evaluate_web_hunter_steer(store, tmp_cfg, run, now=now_dt.timestamp(), state=state)
-    assert decision is None
-    assert not state.get("low_budget_steered")

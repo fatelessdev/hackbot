@@ -462,46 +462,6 @@ def test_coverage_watchdog_oracle_and_pipeline_verdict_guards(
     assert "flow_cookie_only" not in alert_ids
     assert "flow_canary_real" in alert_ids
 
-    # Watchdog mass_creation_spray fires after >=35 creation/conflict POSTs in 4m
-    t_base = 1_800_000_000.0
-    _prog_m = store.get_program("prg_gw")
-    tid_mc = "tgt_mc_t80"
-    store.upsert_target(
-        Target(
-            target_id=tid_mc,
-            program_id="prg_gw",
-            surface_type="web",
-            campaign_mode="bounty_ev",
-            source_path="https://api.example.com",
-            status="scouting",
-            shared_folder=str(tmp_cfg.work_dir / tid_mc / "shared"),
-            updated_at=web_watchdog._iso_from_ts(t_base),
-        )
-    )
-    seed_run(store, run_id="run_mc_t80", target_id=tid_mc, role="web_deep")
-    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (web_watchdog._iso_from_ts(t_base), "run_mc_t80"))
-    store.conn.commit()
-    for i in range(36):
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_mc_{i}",
-                ts=web_watchdog._iso_from_ts(t_base + 10 + i),
-                target_id=tid_mc,
-                actor_profile="unauth",
-                host="api.example.com",
-                method="POST",
-                path_shape="/api/v1/accounts",
-                status=201 if i < 28 else 409,
-                body_hash=f"hmc{i}".ljust(64, "0"),
-                body_len=24,
-                flow_file_ref=str(tmp_cfg.flows_dir / f"flow_mc_{i}.json.gz"),
-                scope_status="in_scope",
-                run_id="run_mc_t80",
-            )
-        )
-    w_res = web_watchdog.evaluate_web_hunter_steer(store, tmp_cfg, dict(store.get_run("run_mc_t80")), now=t_base + 60, state={})
-    assert w_res is not None and w_res[0] == "mass_creation_spray"
-
     # GatewayHandler runtime checks: transport elapsed_ms, oracle actor swap, verdict hold guidance, cited_extra_flows, report sync, duplicate flow guard
     calls_seen: list[tuple[str, str]] = []
 
@@ -1188,49 +1148,11 @@ def test_turn82_oracle_readonly_guard_collection_refutation_parser_415_cache_dyn
     assert "--from-flow" in dossier_txt and "--cookies-stdin" in dossier_txt
     assert "--cookies-json" not in dossier_txt
 
-    # 6. P1/P2: Watchdog scales steer budget for 240-min real-world hunts (fires at steer_count=6, blocked at budget_min=60)
-    tid_wd = hq.add_web_target(store, tmp_cfg, handle="t82-wd", urls=["https://wd.example.com/"])["target"]
-    seed_run(store, run_id="run_t82_wd", target_id=tid_wd, role="web_deep")
-    for i in range(45):
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_wd403_{i}",
-                target_id=tid_wd,
-                ts=f"2026-12-12T10:00:{i % 60:02d}Z",
-                actor_profile="user_a",
-                method="GET",
-                host="wd.example.com",
-                path_shape="/gated",
-                status=403,
-                content_type="application/json",
-                body_len=18,
-                body_hash=sha256_text('{"error":"denied"}'),
-                scope_status="in_scope",
-                flow_file_ref=str(tmp_path / "dummy.json.gz"),
-                run_id="run_t82_wd",
-            )
-        )
-    run_row = dict(store.get_run("run_t82_wd") or {})
-    run_row["started_at"] = "2026-12-12T09:50:00Z"
-    from hackbot.core.util import parse_iso_ts
-    now_ts = parse_iso_ts("2026-12-12T10:01:00Z").timestamp()
-    cfg_60 = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir, max_hunt_minutes=60)
-    res_60 = web_watchdog.evaluate_web_hunter_steer(
-        store, cfg_60, run_row, now=now_ts, state={"steer_count": 6, "last_steer_ts": 0.0}
-    )
-    assert res_60 is None
-    cfg_240 = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir, max_hunt_minutes=240)
-    res_240 = web_watchdog.evaluate_web_hunter_steer(
-        store, cfg_240, run_row, now=now_ts, state={"steer_count": 6, "last_steer_ts": 0.0}
-    )
-    assert res_240 is not None and res_240[0] in ("static_gate_fixation", "blind_403_spray")
-
-
 def test_turn83_hide_midrun_clock_and_reveal_only_at_final_15m(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
 ) -> None:
     from datetime import datetime, timedelta, timezone
-    from hackbot.core.util import parse_iso_ts, sha256_text
+    from hackbot.core.util import sha256_text
     from hackbot.runtime import hq
 
     tid = hq.add_web_target(store, tmp_cfg, handle="t83-clock", urls=["https://clock.example.com/"])["target"]
@@ -1238,58 +1160,8 @@ def test_turn83_hide_midrun_clock_and_reveal_only_at_final_15m(
     seed_run(store, run_id="run_t83", target_id=tid, role="web_deep")
     store.merge_twin_sidecar(str(store.get_target(tid)["program_id"]), "routes", ["/api/v1/a", "/api/v1/b", "/api/v1/c"])
 
-    for i in range(45):
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_t83_{i}",
-                target_id=tid,
-                ts=f"2026-12-12T10:00:{i % 60:02d}Z",
-                actor_profile="user_a",
-                method="GET",
-                host="clock.example.com",
-                path_shape="/gated",
-                status=403,
-                content_type="application/json",
-                body_len=18,
-                body_hash=sha256_text('{"error":"denied"}'),
-                scope_status="in_scope",
-                flow_file_ref=str(tmp_path / "dummy.json.gz"),
-                run_id="run_t83",
-            )
-        )
-
-    # 1. Mid-run watchdog steer (> 15m remaining) MUST hide exact elapsed/budget numbers
-    run_row = dict(store.get_run("run_t83") or {})
-    run_row["started_at"] = "2026-12-12T09:50:00Z"
+    # Coverage stop & compact_brief hide exact clock when remaining > 15m and reveal when <= 15m
     cfg_90 = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir, max_hunt_minutes=90)
-    now_mid = parse_iso_ts("2026-12-12T10:01:00Z").timestamp()  # 11m elapsed, 79m remaining
-    mid_steer = web_watchdog.evaluate_web_hunter_steer(
-        store, cfg_90, run_row, now=now_mid, state={"steer_count": 0, "last_steer_ts": 0.0}
-    )
-    assert mid_steer is not None and mid_steer[0] != "low_budget_checkpoint"
-    assert "elapsed=" not in mid_steer[1]
-    assert "Hunt budget is not low" in mid_steer[1]
-
-    # 2. Final <= 15m checkpoint reveals exact time EVEN WHEN candidates are already filed (cands_total > 0)
-    cand_id = store.add_candidate(
-        target_id=tid,
-        reporter=store.get_run("run_t83"),
-        title="Already filed bug",
-        locations=["/api/v1/a"],
-        shipped_version="live",
-        attacker_story="Proved cross-tenant read on /api/v1/a.",
-    )
-    store.conn.execute("UPDATE candidates SET created_at='2026-12-12T10:05:00Z' WHERE cand_id=?", (cand_id,))
-    store.conn.commit()
-    now_low = parse_iso_ts("2026-12-12T11:10:00Z").timestamp()  # 80m elapsed, 10m remaining
-    lb_steer = web_watchdog.evaluate_web_hunter_steer(
-        store, cfg_90, run_row, now=now_low, state={"steer_count": 6, "last_steer_ts": now_low - 5.0}
-    )
-    assert lb_steer is not None and lb_steer[0] == "low_budget_checkpoint"
-    assert "Only ~10m remaining of your 90m budget" in lb_steer[1]
-    assert "elapsed=80.0m/90m" in lb_steer[1]
-
-    # 3. Coverage stop & compact_brief hide exact clock when remaining > 15m and reveal when <= 15m
     tmp_cfg.max_hunt_minutes = 90
     iso_mid = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     store.conn.execute("UPDATE runs SET started_at=? WHERE run_id='run_t83'", (iso_mid,))

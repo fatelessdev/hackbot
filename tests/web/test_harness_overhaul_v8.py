@@ -426,13 +426,6 @@ def test_cli_exit_code_1_sandbox_hidden_choices_report_lint_and_final_gate_sync(
     )
     assert "Report format (§8):" in fm and "Steps to Reproduce" in fm
 
-    # 5. watchdog excludes SPA catch-all HTML 200 routes from underexplored 2xx list
-    for idx, pth in enumerate(("/spa-a", "/spa-b", "/spa-c", "/spa-d")):
-        _write_flow(store.config, store, tid, f"flow_spa_{idx}", path=pth, status=200, content_type="text/html", resp_body="<html>SPA</html>")
-    eps = watchdog._underexplored_2xx_endpoints(store, tid, until_iso="9999-12-31T23:59:59Z")
-    assert all(p not in " ".join(eps) for p in ("/spa-a", "/spa-b", "/spa-c", "/spa-d"))
-    assert any("/api/v1/items" in e for e in eps)
-
 
 def test_stage0_skips_subfinder_on_exact_host_and_runs_katana_on_loopback(tmp_path: Path) -> None:
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")

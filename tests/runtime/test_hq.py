@@ -948,11 +948,12 @@ def test_hq_projects_web_runtime_events_surface_and_surface_aware_final_look(sto
     ):
         emitted |= set(re.findall(r'append_event\(\s*"([a-z0-9_]+)"', f.read_text(encoding="utf-8")))
     web_events = {
-        "web_proxy_dead", "target_gone_410", "hunter_steered", "safety_refusal", "transient_retry", "frontier_restarted",
+        "web_proxy_dead", "target_gone_410", "safety_refusal", "transient_retry", "frontier_restarted",
         "run_ended_stuck", "outbox_error", "orchestrator_error", "relay_wave_started", "relay_wrapup_nudge", "web_coverage_gateway_down",
     }
     assert web_events <= emitted, sorted(web_events - emitted)
     assert web_events <= set(hq._EVENTS)
+    assert "hunter_steered" in hq._EVENTS  # historical event label retained for past runs
 
     _prog, tid = seed_web_target(store)
     tmp_cfg.events_log_path.parent.mkdir(parents=True, exist_ok=True)
